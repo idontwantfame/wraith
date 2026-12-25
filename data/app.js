@@ -227,6 +227,14 @@ function setSignal(id, rssi, minDbm, label, idle) {
   el.setAttribute("aria-label", el.title);
 }
 
+// "On", plus the time until the run limit stops it (m:ss). A program shows its
+// own countdown, and its pulses are too short for the limit to matter.
+function fogOnText(d) {
+  const left = d.ble.run_left_s;
+  if (!left || (d.program && d.program.running)) return "On";
+  return `On · ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+}
+
 function renderStatus(d) {
   if (!d || !d.ble) return;
   const b = d.ble;
@@ -240,7 +248,7 @@ function renderStatus(d) {
               d.wifi.portal ? "setup access point" : "not connected");
   }
 
-  setStat("sFog", b.valid ? (b.fogging ? "On" : "Off") : "…", b.fogging ? "on" : "");
+  setStat("sFog", b.valid ? (b.fogging ? fogOnText(d) : "Off") : "…", b.fogging ? "on" : "");
   // Reflect running state on the START button (unless the user is mid-arm).
   fogRunning = b.valid && b.fogging;
   if (armed && fogRunning) {
@@ -621,10 +629,10 @@ $("faultDismiss").addEventListener("click", () => {
 });
 
 // --- mqtt / home assistant ---------------------------------------------------
-// Saves that send a whole form (MQTT, hostname, time) stay disabled until the
+// Saves of stored settings (time limit, MQTT, hostname, time) stay disabled until the
 // stored settings have loaded into it: saving a half-filled form would wipe
 // stored values (an empty username also drops the saved MQTT password).
-const kConfigSaveButtons = ["btnMqttSave", "btnHostSave", "btnTimeSave"];
+const kConfigSaveButtons = ["btnRunLimitSave", "btnMqttSave", "btnHostSave", "btnTimeSave"];
 function setConfigSavesEnabled(on) {
   kConfigSaveButtons.forEach((id) => ($(id).disabled = !on));
 }
@@ -686,11 +694,16 @@ async function loadConfig() {
   $("mqttPass").placeholder = c.mqtt.has_password
     ? "Password saved (leave blank to keep)"
     : "Password (none saved)";
+  if (c.run_limit_min !== undefined) $("runLimit").value = c.run_limit_min;
   if (c.timezone !== undefined) $("tz").value = c.timezone;
   if (c.ntp_server !== undefined) $("ntp").value = c.ntp_server;
   if (c.hostname !== undefined) $("hostname").value = c.hostname;
   setConfigSavesEnabled(true);
 }
+$("btnRunLimitSave").addEventListener("click", async () => {
+  const r = await api("/api/fog/limit", "POST", { minutes: Number($("runLimit").value) });
+  toast(r.ok ? "Time limit saved" : "Rejected: " + (r.error || "?"), !r.ok);
+});
 $("btnHostSave").addEventListener("click", async () => {
   const r = await api("/api/hostname", "POST", { hostname: $("hostname").value.trim() });
   if (!r.ok) return toast("Rejected: " + (r.error || "?"), true);

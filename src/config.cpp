@@ -13,6 +13,7 @@ namespace {
 // project's original name: renaming it would orphan every saved setting.
 constexpr char kNamespace[] = "ulface";
 constexpr char kKeyMac[] = "mac";
+constexpr char kKeyRunLimit[] = "run_max_min";
 constexpr char kKeySsid[] = "ssid";
 constexpr char kKeyPass[] = "pass";
 constexpr char kKeyMqttEn[] = "mqtt_en";
@@ -157,6 +158,8 @@ void Config::loadCache() {
 
   ConfigData d;
   d.targetMac = str(kKeyMac, "");
+  d.runLimitMinutes =
+      runLimitOrDefault(prefs_.isKey(kKeyRunLimit) ? prefs_.getUShort(kKeyRunLimit) : 0);
   d.wifiSsid = str(kKeySsid, "");
   d.wifiPass = str(kKeyPass, "");
   d.mqtt.enabled = boolean(kKeyMqttEn, false);
@@ -201,6 +204,15 @@ bool Config::setTargetMac(const std::string& mac) {
   if (prefs_.putString(kKeyMac, mac.c_str()) == 0 && !mac.empty()) return false;
   Lock lock(mutex_);
   cache_.targetMac = mac;
+  return true;
+}
+
+bool Config::setRunLimitMinutes(uint16_t minutes) {
+  if (!open_ || !isValidRunLimitMinutes(minutes)) return false;
+  WriteLock wlock(writeMux_);
+  if (prefs_.putUShort(kKeyRunLimit, minutes) == 0) return false;
+  Lock lock(mutex_);
+  cache_.runLimitMinutes = minutes;
   return true;
 }
 

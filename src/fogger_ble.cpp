@@ -156,6 +156,7 @@ void FoggerBle::loop() {
       (client_ == nullptr || !asClient(client_)->isConnected())) {
     handleDisconnect();
   }
+  enforceRunLimit();  // whatever the link state: a STOP latched now goes out on reconnect
   const uint32_t now = millis();
 
   switch (link_.load()) {
@@ -203,6 +204,31 @@ void FoggerBle::loop() {
       statusCb_(snap);
     }
   }
+}
+
+// Stop fog that has run for as long as Settings allows.
+void FoggerBle::enforceRunLimit() {
+  const FoggerSnapshot snap = snapshot();
+  const uint32_t now = millis();
+  const uint32_t limitMs = runLimitMs_.load();
+  if (runLimit_.observe(readOutput(snap.connected, snap.status.valid,
+                                   snap.status.outputActive != 0, snap.lastStatusMs, now))) {
+    // The machine ended or refused the run. Send a STOP too, as a program does, so
+    // it can't come back on untimed; but never over a newer START.
+    uint8_t none = kRunNone;
+    runIntent_.compare_exchange_strong(none, kRunStop);
+  }
+  const bool expired = runLimit_.expired(now, limitMs);
+  if (expired) {
+    // Latched again on every pass until a STOP is delivered (onStopDelivered), so
+    // a START that replaced an unsent one is itself followed by a STOP.
+    requestFogStop();
+    if (!runExpired_) {
+      log_w("fogger_ble: fog ran for %u min, the limit; stopping", (unsigned)(limitMs / 60000));
+    }
+  }
+  runExpired_ = expired;
+  runRemainingMs_.store(runLimit_.remainingMs(now, limitMs));
 }
 
 // While connected, refresh the signal from the live link. The advertisement
@@ -353,15 +379,22 @@ void FoggerBle::stopBeforeDrop() {
   const size_t len = buildFogStop(buf);
   for (int attempt = 0; attempt < kStopBeforeDropAttempts; ++attempt) {
     if (writeFrame(buf, len)) {
-      uint8_t expected = kRunStop;  // a latched STOP has now been delivered
-      runIntent_.compare_exchange_strong(expected, kRunNone);
-      fogStopOwed_.store(false);
+      onStopDelivered();
       return;
     }
   }
   // Keep a STOP latched so it is delivered on the next connect, not dropped.
   runIntent_.store(kRunStop);
   log_w("fogger_ble: STOP before dropping the link failed; latched, disconnecting");
+}
+
+// The machine has its STOP: forget the latched one (CAS, so a START that arrived
+// during the write isn't lost), the one owed since a link drop, and the run clock.
+void FoggerBle::onStopDelivered() {
+  uint8_t expected = kRunStop;
+  runIntent_.compare_exchange_strong(expected, kRunNone);
+  fogStopOwed_.store(false);
+  runLimit_.end();
 }
 
 void FoggerBle::inhibitStarts() {
@@ -542,6 +575,7 @@ FoggerSnapshot FoggerBle::snapshot() const {
   snap.status = lastStatus_;
   portEXIT_CRITICAL(&mux_);
 
+  snap.runRemainingMs = runRemainingMs_.load();
   snap.link = link_.load();
   snap.connected = (snap.link == LinkState::kConnected);
   // Treat long-silent telemetry as not current (link may be up but mute).
@@ -637,9 +671,7 @@ void FoggerBle::serviceCommands() {
       log_w("fogger_ble: power-off not written in time; dropped (STOP still latched)");
     } else if (writeFrame(buf, buildPowerOff(buf))) {
       powerOffReq_.store(false);  // the hold stays until the link drops
-      uint8_t expected = kRunStop;
-      runIntent_.compare_exchange_strong(expected, kRunNone);
-      fogStopOwed_.store(false);
+      onStopDelivered();
       log_i("fogger_ble: power-off sent; the machine switches off in a few seconds");
       return;
     }
@@ -664,12 +696,10 @@ void FoggerBle::serviceCommands() {
   const uint8_t intent = runIntent_.load();
 
   // STOP has priority and is retried: if its write fails, nothing else goes this
-  // pass. Clear via CAS so a START arriving mid-write isn't lost.
+  // pass.
   if (intent == kRunStop) {
     if (writeFrame(buf, buildFogStop(buf))) {
-      uint8_t expected = kRunStop;
-      runIntent_.compare_exchange_strong(expected, kRunNone);
-      fogStopOwed_.store(false);  // the machine has its STOP now
+      onStopDelivered();
     } else {
       return;
     }
@@ -701,8 +731,12 @@ void FoggerBle::serviceCommands() {
     } else if ((int32_t)(millis() - runIntentAtMs_.load()) > (int32_t)kStartWriteTtlMs) {
       // Too stale (writes kept failing): drop it rather than ignite late.
       runIntent_.compare_exchange_strong(expected, kRunNone);
-    } else if (writeFrame(buf, buildFogStart(buf))) {
-      runIntent_.compare_exchange_strong(expected, kRunNone);
+    } else {
+      runLimit_.start(millis());
+      if (writeFrame(buf, buildFogStart(buf))) {
+        runLimit_.startDelivered(millis());
+        runIntent_.compare_exchange_strong(expected, kRunNone);
+      }
     }
   }
 }

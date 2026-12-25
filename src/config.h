@@ -12,12 +12,16 @@
 #include <string>
 
 #include "mqtt_settings.h"
+#include "run_limit.h"
 
 namespace fogger {
 
 // Full persisted configuration. Values are the in-RAM view of NVS.
 struct ConfigData {
   std::string targetMac;        // bound machine BLE MAC; "" = none chosen yet
+
+  // Longest continuous fog run started from Wraith, in minutes (run_limit.h).
+  uint16_t runLimitMinutes = kRunLimitDefaultMinutes;
 
   std::string wifiSsid;         // saved STA network; "" = none (portal on boot)
   std::string wifiPass;
@@ -60,6 +64,7 @@ class Config {
   // They may be called from any task: one writer lock serialises each whole
   // NVS-write + cache-update, so concurrent setters can't interleave keys.
   bool setTargetMac(const std::string& mac);
+  bool setRunLimitMinutes(uint16_t minutes);
   bool setWifi(const std::string& ssid, const std::string& pass);
   bool clearWifi();
   // Validates (transport, port, path, topic, CA required for TLS) and persists.

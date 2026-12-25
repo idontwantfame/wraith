@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "fogger_protocol.h"
+#include "run_limit.h"
 
 namespace fogger {
 
@@ -37,6 +38,7 @@ struct FoggerSnapshot {
                               // 2 s), else the last advertisement; 0 if unknown
   uint32_t lastStatusMs = 0;  // millis() when the last valid frame arrived, 0 if never
   uint32_t framesParsed = 0;  // total valid status frames since begin()
+  uint32_t runRemainingMs = 0;  // until the run limit stops this fog run; 0 = no run
   StatusFrame status;         // last parsed telemetry (see .valid)
 };
 
@@ -93,6 +95,13 @@ class FoggerBle {
   // the link drops, or for 15 s, START/density/fan are refused.
   bool requestPowerOff();
 
+  // Longest continuous fog run, whoever started it (web, MQTT); a STOP is latched
+  // when it is reached. Thread-safe; applies at once, to a running run too. An
+  // out-of-range value means the default (see run_limit.h).
+  void setRunLimitMinutes(uint16_t minutes) {
+    runLimitMs_.store(runLimitMs(runLimitOrDefault(minutes)));
+  }
+
   // One-way: refuse every later START/density/fan (any task) and turn a latched
   // START into a STOP. Called before a reboot so nothing (MQTT task, web) can
   // ignite during the final STOP flush.
@@ -139,6 +148,8 @@ class FoggerBle {
   void stopBeforeDrop();                     // write STOP before abandoning a live link
   void handleDisconnect();                   // link teardown (loop() thread only)
   void serviceCommands();                    // write latched intents (loop only)
+  void enforceRunLimit();                    // latch STOP at the run limit (loop only)
+  void onStopDelivered();                    // bookkeeping after any STOP write (loop only)
   void pollLinkRssi(uint32_t now);           // refresh rssi_ from the live link (loop only)
   bool writeFrame(const uint8_t* buf, size_t len);  // one GATT write
   void recordDiscovered(const std::string& mac, const std::string& name, int rssi);
@@ -175,6 +186,12 @@ class FoggerBle {
   std::atomic<uint32_t> powerOffHoldUntilMs_{0};
   std::atomic<uint32_t> densVal_{0};
   std::atomic<uint32_t> fanVal_{0};
+
+  // Run limit: the clock is loop()-only; the setting and the time left cross tasks.
+  RunLimit runLimit_;
+  bool runExpired_ = false;  // limit reached, STOP not delivered yet (logged once)
+  std::atomic<uint32_t> runLimitMs_{runLimitMs(kRunLimitDefaultMinutes)};
+  std::atomic<uint32_t> runRemainingMs_{0};
 
   // Set by the NimBLE host task's disconnect callback; the real cleanup runs on
   // loop() so loop-owned state has a single writer.

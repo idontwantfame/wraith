@@ -44,7 +44,8 @@
         <button id="btnStart" class="btn btn-start">START FOG</button>
         <button id="btnStop" class="btn btn-stop">STOP</button>
       </div>
-      <p class="hint">Start is attended-only; it asks for confirmation. Stop is always one tap.</p>
+      <p class="hint">Start is attended-only; it asks for confirmation. Stop is always one tap.
+        Fog also stops by itself at the time limit in Settings.</p>
 
       <div class="control-row">
         <label for="density">Density <output id="densityOut">…</output></label>
@@ -87,7 +88,8 @@
         <button id="btnWifiScan" class="btn btn-ghost">Scan</button>
       </div>
       <p id="setupNotice" class="hint setup-notice" hidden>Setup mode: choose your Wi-Fi
-        network below. Everything else works once Wraith is on your network; then
+        network below. Stopping fog works here too; everything else works once
+        Wraith is on your network. Then
         open <code>http://wraith.local</code> (or the name you gave it).</p>
       <p class="hint">Status: <code id="wifiState">…</code> · <code id="wifiIp">…</code></p>
       <ul id="wifiList" class="list"></ul>
@@ -108,6 +110,13 @@
         <button id="btnMachinePowerOff" class="btn btn-ghost">Power off machine</button>
       </div>
       <ul id="machineList" class="list"></ul>
+      <div class="form">
+        <label class="hint" for="runLimit">Longest fog run (minutes)</label>
+        <input id="runLimit" type="number" inputmode="numeric" min="1" max="120" step="1" value="10" />
+        <button id="btnRunLimitSave" class="btn btn-primary" disabled>Save time limit</button>
+      </div>
+      <p class="hint">Fog started here or from Home Assistant stops after this long
+        (1 to 120 minutes). Applies immediately, also to fog that is running.</p>
 
       <h2>Home Assistant (MQTT)</h2>
       <p class="hint">Status: <code id="mqttState">…</code></p>

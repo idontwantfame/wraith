@@ -20,6 +20,8 @@ optional MQTT / Home Assistant integration over Wi-Fi.
 | `fogger_protocol.h` | Wire protocol: command builders, status parser, stream reassembler. No Arduino dependencies, so it is host-tested. |
 | `fogger_ble` | NimBLE central: scan, connect / reconnect, commands queued and written from `loop()`, a latched STOP; reads the live link's signal every 2 s. |
 | `sequencer` | Timed programs (on / off / repeat) with safety caps. |
+| `run_limit.h` | The time limit for a fog run (host-tested). |
+| `setup_access.h` | What the open setup network may do (host-tested). |
 | `web_server` | ESPAsyncWebServer: the UI (compiled into the firmware from `data/` by `tools/web_assets.py`, served gzipped), `/api/*`, the `/ws` status push, the captive portal, signed OTA. |
 | `mqtt_ha`, `mqtt_settings.h` | ESP-IDF esp-mqtt client on its own task, Home Assistant discovery, settings validation (host-tested). |
 | `wifi_mgr` | Station mode with an open, setup-only access point as fallback, captive portal, mDNS. Joins the strongest access point of the network (full scan, sorted by signal); no roaming afterwards. |
@@ -42,6 +44,13 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
   If the link drops while fogging, a stop is sent as soon as it reconnects.
 - Starting is two-step on the server: `POST /api/fog/arm`, then
   `POST /api/fog/start` within 8 s. The UI asks for confirmation.
+- **Fog started from Wraith ends by itself.** Fog started by hand or over MQTT is
+  stopped after the limit in Settings (`run_limit.h`): 10 minutes by default,
+  1 to 120, never unlimited. Starting again meanwhile doesn't extend the run, and
+  the clock runs on without telemetry or a link. Once the limit is reached, the
+  stop is repeated until it is delivered. If the machine ends or refuses a run
+  itself, a stop is sent too, so it can't come back on untimed. Fog started with
+  the machine's own button isn't timed, and a controller restart loses the clock.
 - Programs: at most 60 s per pulse and a 2-hour total runtime; a manual or MQTT
   command cancels a running program. The serial `stop` cancels programs too.
 - **A program never restarts fog the machine stopped.** During each pulse it
@@ -92,13 +101,15 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
   the first 10 minutes after power-on** (it closes again after that once nobody
   is on it; later failures are just retried, so power-cycle Wraith to
   reconfigure). While it is up, the server allows only `GET /api/status`,
-  `GET /api/wifi/scan` and `POST /api/wifi/connect`, for every client;
-  everything else (fog, power-off, MQTT, OTA, settings) is refused. Residual
+  `GET /api/wifi/scan`, `POST /api/wifi/connect` and the two stop routes
+  (`/api/fog/stop`, `/api/program/stop`), for every client (`setup_access.h`);
+  everything else (starting fog, power-off, MQTT, OTA, settings) is refused.
+  STOP is allowed because this network can appear while fog runs. Residual
   risks: the home Wi-Fi password typed during setup crosses the open network
-  unencrypted, and someone nearby while it is up can point Wraith at their own
-  network and then use it there. WPA3 "Enhanced Open" (encrypted, no password)
-  would close the first; ESP-IDF supports it on a C3 access point only from
-  6.1 (Arduino 4.0), so revisit once that is stable.
+  unencrypted, and someone nearby while it is up can stop fog, or point Wraith
+  at their own network and then use it there. WPA3 "Enhanced Open" (encrypted,
+  no password) would close the first; ESP-IDF supports it on a C3 access point
+  only from 6.1 (Arduino 4.0), so revisit once that is stable.
 - The **device password** authorises remote fog START over MQTT. The user
   chooses it the first time they allow remote START; it is needed again to
   change the broker / topic / TLS trust while remote START is on. A factory
@@ -120,10 +131,11 @@ JSON bodies. `/ws` pushes the same JSON as `/api/status` about once a second.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/status` | Machine link, fog state, batteries, machine report, program (incl. `last_stop`), Wi-Fi (incl. access point `bssid` / `channel`), MQTT, `fw_build`, `heap` (`free`, `min_free` since boot, `max_block`), `boot` (`reason`, `reason_code`, `uptime_s`), `ws_clients` |
+| GET | `/api/status` | Machine link, fog state (incl. `run_left_s` until the time limit), batteries, machine report, program (incl. `last_stop`), Wi-Fi (incl. access point `bssid` / `channel`), MQTT, `fw_build`, `heap` (`free`, `min_free` since boot, `max_block`), `boot` (`reason`, `reason_code`, `uptime_s`), `ws_clients` |
 | GET | `/api/config` | Saved settings (never returns passwords) |
 | POST | `/api/fog/arm`, `/api/fog/start` | Two-step fog start |
 | POST | `/api/fog/stop` | Stop fog and any program |
+| POST | `/api/fog/limit` | `{"minutes": 1..120}`: longest fog run; applies at once |
 | POST | `/api/density` | `{"value": 8000..40000}` |
 | POST | `/api/fan` | `{"value": 35..100}` |
 | POST | `/api/program/start` | `{"on_sec", "off_sec", "repeats"}`; needs the arm step like a start |

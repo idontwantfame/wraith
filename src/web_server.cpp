@@ -11,6 +11,7 @@
 #include <new>
 
 #include "fw_version.h"
+#include "setup_access.h"
 #include "web_assets.h"  // generated from data/ by tools/web_assets.py
 
 namespace fogger {
@@ -78,13 +79,12 @@ const char* resetReasonName(esp_reset_reason_t reason) {
 // fooled by a client addressing the station IP through the AP, or by IPv6.
 bool setupNetworkUp() { return (WiFi.getMode() & WIFI_MODE_AP) != 0; }
 
-// What may be done while the setup network is up: an allow-list of exactly
-// the status read, the Wi-Fi scan and choosing a network.
+// What may be done while the setup network is up: the allow-list in setup_access.h.
 bool allowedOnSetupNetwork(AsyncWebServerRequest* req) {
-  const String& url = req->url();
-  if (req->method() == HTTP_POST) return url == "/api/wifi/connect";
-  if (req->method() == HTTP_GET) return url == "/api/status" || url == "/api/wifi/scan";
-  return false;
+  const SetupMethod method = req->method() == HTTP_POST  ? SetupMethod::kPost
+                             : req->method() == HTTP_GET ? SetupMethod::kGet
+                                                         : SetupMethod::kOther;
+  return setupNetworkAllows(method, req->url().c_str());
 }
 
 void sendResult(AsyncWebServerRequest* req, bool ok, const char* err = nullptr) {
@@ -247,6 +247,8 @@ std::string WebServer::buildStatusJson() const {
   ble["rssi"] = snap.rssi;
   ble["valid"] = f.valid;
   ble["fogging"] = f.isFogging();
+  // Whole seconds until the run limit stops this run, rounded up; 0 = no run.
+  ble["run_left_s"] = (snap.runRemainingMs + 999) / 1000;
   ble["density"] = f.density;
   ble["fan"] = f.fan;
   ble["batt_a"] = f.batteryA;
@@ -445,9 +447,9 @@ bool WebServer::guardMutation(AsyncWebServerRequest* req) {
     return false;
   }
   // The setup network is open, so anyone nearby can join it while it is up.
-  // Meanwhile only the status read, the Wi-Fi scan and choosing a network are
-  // allowed (setupNetworkUp); everything that acts on the machine or changes
-  // the device needs Wraith on the home network.
+  // Meanwhile only the status read, the Wi-Fi scan, choosing a network and STOP
+  // are allowed (setup_access.h); everything else that acts on the machine or
+  // changes the device needs Wraith on the home network.
   if (setupNetworkUp() && !allowedOnSetupNetwork(req)) {
     sendJson(req, 403,
              "{\"ok\":false,\"error\":\"setup mode: connect Wraith to your Wi-Fi first\"}");
@@ -497,6 +499,22 @@ void WebServer::registerRoutes() {
     if (deps_.seq != nullptr) deps_.seq->stop();
     sendResult(req, deps_.fogger->requestFogStop(), "not connected");
   });
+
+  // Longest fog run, in minutes (JSON {minutes}). Applies at once.
+  auto* runLimit = jsonPost(
+      "/api/fog/limit", [this](AsyncWebServerRequest* req, JsonVariant& json) {
+        if (!guardMutation(req)) return;
+        JsonVariant v = json["minutes"];
+        if (!v.is<int>() || !isValidRunLimitMinutes(v.as<int>())) {
+          sendResult(req, false, "enter whole minutes, 1 to 120");
+          return;
+        }
+        const uint16_t minutes = static_cast<uint16_t>(v.as<int>());
+        const bool ok = deps_.config->setRunLimitMinutes(minutes);
+        if (ok) deps_.fogger->setRunLimitMinutes(minutes);
+        sendResult(req, ok, "could not store the setting");
+      });
+  server_.addHandler(runLimit);
 
   // --- Timed programs ("modes") ---
   auto* progStart = jsonPost(
@@ -665,6 +683,7 @@ void WebServer::registerRoutes() {
     const ConfigData c = deps_.config->get();
     JsonDocument doc;
     doc["target_mac"] = c.targetMac;
+    doc["run_limit_min"] = c.runLimitMinutes;
     doc["wifi_ssid"] = c.wifiSsid;
     doc["timezone"] = c.timezone;
     doc["ntp_server"] = c.ntpServer;

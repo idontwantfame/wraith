@@ -190,6 +190,7 @@ void setup() {
   // BLE central. Empty target => discover-only until one is chosen in the UI.
   fogger::FoggerBleConfig bcfg;
   bcfg.targetMac = g_config.get().targetMac;
+  g_fogger.setRunLimitMinutes(g_config.get().runLimitMinutes);
   if (!g_fogger.begin(bcfg)) {
     Serial.println(F("WARN: BLE init failed; the machine can't be reached"));
   }
@@ -198,7 +199,7 @@ void setup() {
 
   // Wi-Fi: saved STA creds, else the captive portal on an open setup network.
   // Open on purpose (onboarding needs nothing but a phone): over it the web
-  // server allows only reads and choosing Wi-Fi (WebServer::guardMutation).
+  // server allows only what setup_access.h lists (WebServer::guardMutation).
   fogger::WifiConfig wcfg;
   wcfg.ssid = cfg.wifiSsid;
   wcfg.pass = cfg.wifiPass;

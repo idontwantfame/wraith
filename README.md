@@ -17,6 +17,8 @@ Wi-Fi, timed fog programs, and an optional Home Assistant integration over MQTT.
   and fault status live.
 - Timed programs: fog on X seconds, off Y, repeated N times (or until stopped),
   with a 60 s per-pulse and 2-hour total cap.
+- A time limit for fog started by hand or from Home Assistant: 10 minutes, or
+  1 to 120 in Settings.
 - Finds machines nearby and remembers the one you pick; reconnects on its own.
 - Powers the machine off, as its remote does. Switching it back on needs the
   machine's own button.
