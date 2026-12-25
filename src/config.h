@@ -8,7 +8,6 @@
 #include <Arduino.h>
 #include <Preferences.h>
 
-#include <atomic>
 #include <string>
 
 #include "mqtt_settings.h"
@@ -33,8 +32,8 @@ struct ConfigData {
 
   std::string timezone = "GMT0";          // POSIX TZ string (default UTC)
   std::string ntpServer = "pool.ntp.org";
-  // A timezone was chosen (by the user, or a past IP guess). Stops the one-shot
-  // boot auto-guess, so a deliberate GMT0 (UTC) is never replaced.
+  // A timezone was chosen (by the user, or set by the page from the phone's own).
+  // While false the page sets it once; a deliberate GMT0 (UTC) is never replaced.
   bool timezoneChosen = false;
 
   std::string hostname;                    // mDNS/AP name; "" => auto (wraith-xxxxxx)
@@ -58,6 +57,7 @@ class Config {
   // string in ConfigData (passwords, the MQTT CA). Thread-safe.
   bool mqttEnabled() const;
   std::string timezone() const;
+  bool timezoneChosen() const;
 
   // Mutators validate, persist to NVS, and update the cache. Return false on
   // invalid input or a flash write failure (cache is left unchanged then).
@@ -71,12 +71,6 @@ class Config {
   bool setMqtt(const MqttSettings& mqtt);
   // User-chosen time settings (marks the timezone as chosen).
   bool setTime(const std::string& timezone, const std::string& ntpServer);
-  // Generation of the stored time settings; bumped by every setTime().
-  uint32_t timeGeneration() const;
-  // Store a timezone guessed from IP (NTP server unchanged), unless setTime()
-  // ran since `expectedGeneration` was read: a slow lookup must not overwrite a
-  // timezone the user saved meanwhile. False if discarded or on a flash error.
-  bool applyGuessedTimezone(const std::string& timezone, uint32_t expectedGeneration);
   bool setHostname(const std::string& hostname);  // "" clears (back to auto)
 
   // Raise the OTA anti-downgrade floor to at least `build` (monotonic; never
@@ -103,9 +97,6 @@ class Config {
   bool open_ = false;
   void* mutex_ = nullptr;     // guards cache_ (web task vs loop()); SemaphoreHandle_t
   void* writeMux_ = nullptr;  // recursive; serialises writers (NVS + cache)
-  // Bumped by setTime() under writeMux_; read lock-free (loop() must never wait
-  // on a writer doing a slow NVS commit).
-  std::atomic<uint32_t> timeGen_{0};
 };
 
 }  // namespace fogger

@@ -1,5 +1,7 @@
-# Keeps the SHA-pinned GitHub Actions (workflows and the composite build
-# action) up to date with reviewable pull requests.
+# Keeps the SHA-pinned GitHub Actions (workflows and the composite build action) and
+# the hash-pinned Python tools up to date with reviewable pull requests. It can't
+# read platformio.ini: check the platform and the libraries by hand (README,
+# "Development").
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -8,3 +10,8 @@ updates:
       - /.github/actions/build
     schedule:
       interval: weekly
+
+  - package-ecosystem: pip
+    directory: /tools/ci
+    schedule:
+      interval: monthly

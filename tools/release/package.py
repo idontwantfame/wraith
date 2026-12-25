@@ -12,6 +12,8 @@ Writes release/assets/ (file names carry the chip, e.g. esp32c3):
                                         offset 0 (bootloader, partitions, app)
   ota_public_key.pem                    the key the firmware trusts, to verify
                                         .sig files
+  wraith-<version>-<chip>-packages.txt  every package the build used, with its
+                                        exact version
 and release/notes.md (build number, files, install commands). Signing happens
 later, in the release job that holds the private key.
 """
@@ -20,8 +22,10 @@ import argparse
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from signing_key import public_key_pem  # noqa: E402 (sibling module)
@@ -31,6 +35,13 @@ CHIP_NAME = "ESP32-C3"
 BUILD_DIR = Path(".pio/build") / CHIP
 MARKER_MAGIC = b"WRAITHFW"  # fw_marker.h: magic + uint32 build, little-endian
 VERSION_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
+
+
+class AssetNames(NamedTuple):
+    firmware: str
+    factory: str
+    public_key: str
+    packages: str
 
 
 def fail(message: str) -> None:
@@ -48,6 +59,23 @@ def asset_prefix(version: str) -> str:
     return f"wraith-{version}-{CHIP}"
 
 
+def asset_names(version: str) -> AssetNames:
+    """Every file of a release, before signing (check_release.py accepts no others)."""
+    prefix = asset_prefix(version)
+    return AssetNames(f"{prefix}-firmware.bin", f"{prefix}-factory.bin", "ota_public_key.pem",
+                      f"{prefix}-packages.txt")
+
+
+def used_packages() -> str:
+    """What the build was made of: platformio.ini pins the platform and the
+    libraries, and the platform brings its own list of tools."""
+    result = subprocess.run(["pio", "pkg", "list", "-e", CHIP], capture_output=True, text=True,
+                            check=False)
+    if result.returncode != 0 or not result.stdout.strip():
+        fail(f"`pio pkg list` failed: {result.stderr.strip()}")
+    return result.stdout
+
+
 def notes(version: str, build: int) -> str:
     name = asset_prefix(version)
     return f"""For **{CHIP_NAME}** boards with 4 MB flash. Build number **{build}** (the UTC
@@ -59,6 +87,7 @@ updates both.
 | `{name}-firmware.bin` + `.sig` | Update over Wi-Fi: Settings → Firmware update (pick both files) |
 | `{name}-factory.bin` | First install over USB, at offset `0x0`. **Erases saved settings.** |
 | `ota_public_key.pem` | The key the firmware trusts; verifies the `.sig` files |
+| `{name}-packages.txt` | The exact versions this was built from |
 | `SHA256SUMS` + `.sig` | Checksums of every file, signed with the same key |
 
 First install (esptool 5; with esptool 4 use `write_flash`):
@@ -91,20 +120,21 @@ def main() -> None:
         fail(f"missing {', '.join(missing)}; run `pio run` first")
 
     build = read_build(inputs["firmware.bin"].read_bytes())
-    name = asset_prefix(args.version)
+    names = asset_names(args.version)
 
     assets = args.out / "assets"
     shutil.rmtree(args.out, ignore_errors=True)
     assets.mkdir(parents=True)
-    shutil.copyfile(inputs["firmware.bin"], assets / f"{name}-firmware.bin")
-    shutil.copyfile(inputs["firmware.factory.bin"], assets / f"{name}-factory.bin")
+    shutil.copyfile(inputs["firmware.bin"], assets / names.firmware)
+    shutil.copyfile(inputs["firmware.factory.bin"], assets / names.factory)
+    (assets / names.packages).write_text(used_packages())
     try:
-        (assets / "ota_public_key.pem").write_text(public_key_pem())
+        (assets / names.public_key).write_text(public_key_pem())
     except ValueError as error:
         fail(str(error))
     (args.out / "notes.md").write_text(notes(args.version, build))
 
-    print(f"Packaged {name} (build {build}) into {assets}:")
+    print(f"Packaged {asset_prefix(args.version)} (build {build}) into {assets}:")
     for asset in sorted(assets.iterdir()):
         print(f"  {asset.name}  {asset.stat().st_size} bytes")
     github_output = os.environ.get("GITHUB_OUTPUT")

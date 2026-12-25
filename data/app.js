@@ -1,5 +1,8 @@
 "use strict";
 
+// app.js: status, fog control and programs. The build joins timezone.js, this file and
+// settings.js into one /app.js (tools/web_assets.py), so they share their names.
+
 // --- small helpers ----------------------------------------------------------
 const $ = (id) => document.getElementById(id);
 
@@ -16,35 +19,56 @@ async function api(path, method = "GET", body) {
     opt.headers["Content-Type"] = "application/json";
     opt.body = JSON.stringify(body);
   }
+  // `unsure`: the device may have done it all the same (only its answer was lost).
   try {
     const res = await fetch(path, opt);
-    clearTimeout(timer);
     try {
-      return await res.json();
-    } catch (_) {
-      return { ok: res.ok };
+      const reply = await res.json();
+      return res.status === 503 ? { ...reply, unsure: true } : reply;
+    } catch (e) {
+      if (abort.signal.aborted) throw e;  // the time limit covers the body too
+      return { ok: false, unsure: true, error: "unreadable reply (HTTP " + res.status + ")" };
     }
   } catch (_) {
-    clearTimeout(timer);
     // Device rebooting / dropped off Wi-Fi: surface as a normal rejection so
     // every caller can toast it, and no fetch leaks an unhandled rejection.
-    return { ok: false, error: "network" };
+    return { ok: false, unsure: true, error: "network" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 const kApiTimeoutMs = 10000;
 
+// The usual answer to a button: what was done, or why not.
+function toastResult(r, done, failed = "Rejected") {
+  const reason = r.error || "?";
+  const problem = r.unsure ? `No clear answer (${reason}): it may have worked or not`
+                           : failed + ": " + reason;
+  toast(r.ok ? done : problem, !r.ok);
+}
+
 let toastTimer;
 function toast(msg, isErr = false) {
   const t = $("toast");
-  t.textContent = msg;
   t.classList.toggle("err", isErr);
-  t.hidden = false;
+  t.hidden = false;  // before the text: screen readers announce a change they can see
+  t.textContent = msg;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.hidden = true), isErr ? 6000 : 2600); // errors linger
 }
 
-// True while this page is used over Wraith's open setup network, where the
-// device allows only choosing Wi-Fi (set from the status in renderStatus).
+// A moment, to ask later how long ago it was. Date.now() jumps when the clock is set,
+// and performance.now() can stand still while a phone sleeps, so the longer one counts.
+function moment() {
+  return { mono: performance.now(), wall: Date.now() };
+}
+function msSince(m) {
+  return Math.max(performance.now() - m.mono, Date.now() - m.wall);
+}
+
+// True while this page is used over Wraith's open setup network, where the device
+// allows only the status, choosing Wi-Fi and STOP (set from the status in
+// renderStatus).
 let setupMode = false;
 
 // --- tabs --------------------------------------------------------------------
@@ -79,6 +103,7 @@ let dragging = false;
 // value until the device confirms it (or a grace timeout) so an in-flight status
 // frame can't briefly snap the slider back to the previous value.
 const sliderPending = {};
+const kSliderGraceMs = 3000;
 
 // Reconnects and fallback polling back off while the device keeps failing (2 s,
 // doubling to 30 s, with jitter), and polling is one request at a time. Fixed
@@ -88,18 +113,20 @@ const kRetryMinMs = 2000;
 const kRetryMaxMs = 30000;
 const kWsStableMs = 10000;  // open this long before the back-off resets
 let wsRetryMs = kRetryMinMs;
-let wsOpenedAt = 0;
+let wsRetryTimer = null;  // set while waiting to connect again
+let wsOpenedAt = null;
 
 function withJitter(ms) {
   return ms + Math.random() * 0.3 * ms;
 }
 
 function scheduleWsRetry() {
-  setTimeout(connectWs, withJitter(wsRetryMs));
+  wsRetryTimer = setTimeout(connectWs, withJitter(wsRetryMs));
   wsRetryMs = Math.min(wsRetryMs * 2, kRetryMaxMs);
 }
 
 function connectWs() {
+  wsRetryTimer = null;
   try {
     ws = new WebSocket(`ws://${location.host}/ws`);
   } catch (_) {
@@ -108,21 +135,97 @@ function connectWs() {
   }
   ws.onopen = () => {
     wsOk = true;
-    wsOpenedAt = Date.now();
+    wsOpenedAt = moment();
+    socketHeardAt = wsOpenedAt;
   };
   ws.onclose = () => {
     wsOk = false;
     // A socket the device keeps closing right away doesn't reset the back-off.
-    if (wsOpenedAt && Date.now() - wsOpenedAt >= kWsStableMs) wsRetryMs = kRetryMinMs;
-    wsOpenedAt = 0;
+    if (wsOpenedAt && msSince(wsOpenedAt) >= kWsStableMs) wsRetryMs = kRetryMinMs;
+    wsOpenedAt = null;
     scheduleWsRetry();
   };
   ws.onmessage = (e) => {
+    socketHeardAt = moment();
     try {
       renderStatus(JSON.parse(e.data));
     } catch (_) {}
   };
 }
+
+// The device sends a status every second. When none arrives, the last one must not
+// stay on screen as if it were live: "Off" could be a machine that is fogging.
+const kOfflineMs = 5000;
+const kDeadSocketMs = 15000;  // longer: a Wi-Fi scan can hold replies up for ~10 s
+const kStopFailedMs = 5000;   // a failed STOP is shown at least this long
+let statusAt = moment();
+let socketHeardAt = statusAt;
+let offline = false;
+let stopPending = false;
+let stopFailedAt = null;  // until a STOP gets through or fog is seen to be off
+
+function alertMessage() {
+  if (offline) return "Controller offline. To stop fog, use the machine's own button.";
+  if (stopFailedAt) return "STOP failed. To stop fog, use the machine's own button.";
+  if (stopPending) {
+    return "STOP is waiting for the machine to reconnect. To stop fog now, use its own button.";
+  }
+  return "";
+}
+
+// Written only when it changes, or screen readers would repeat it every second.
+function showAlert() {
+  const text = alertMessage();
+  if ($("alertText").textContent === text) return;
+  $("alertBanner").hidden = !text;
+  $("alertText").textContent = text;
+}
+
+function showOffline() {
+  if (offline) return;
+  offline = true;
+  $("linkText").textContent = "Controller offline";
+  $("linkPill").className = "pill pill-warn";
+  setSignal("sigBle", 0, BLE_BAR_DBM, "Machine signal", "unknown");
+  setSignal("sigWifi", 0, WIFI_BAR_DBM, "Wi-Fi signal", "unknown");
+  setStat("sFog", "unknown", "");
+  setStat("sBatt", "…", "");
+  for (const id of ["progState", "wifiState", "wifiIp", "curTarget", "mqttState", "devTime"]) {
+    $(id).textContent = "unknown";
+  }
+  for (const id of ["clock", "densityOut", "fanOut"]) $(id).textContent = "…";
+  $("progEnded").hidden = true;
+  $("faultBanner").hidden = true;
+  fogRunning = false;
+  if (!startArm.armed()) startArm.reset();
+  showAlert();
+}
+
+// A connection can die without either end noticing (a phone that changed
+// networks): give it up, so that polling and a new one take over.
+function dropDeadSocket() {
+  const dead = ws;
+  dead.onopen = dead.onclose = dead.onmessage = null;
+  dead.close();
+  wsOk = false;
+  scheduleWsRetry();
+}
+
+function checkLive() {
+  if (msSince(statusAt) >= kOfflineMs) showOffline();
+  if (wsOk && msSince(socketHeardAt) >= kDeadSocketMs) dropDeadSocket();
+}
+setInterval(checkLive, 1000);
+
+// Back in view (a phone that slept): check at once, and don't sit out a long back-off.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  checkLive();
+  if (wsRetryTimer === null) return;
+  clearTimeout(wsRetryTimer);
+  wsRetryMs = kRetryMinMs;
+  connectWs();
+});
 
 let pollDelayMs = kRetryMinMs;
 async function pollStatus() {
@@ -238,6 +341,12 @@ function fogOnText(d) {
 function renderStatus(d) {
   if (!d || !d.ble) return;
   const b = d.ble;
+  statusAt = moment();
+  offline = false;
+  stopPending = Boolean(b.stop_pending);
+  const fogOff = b.valid && !b.fogging;
+  if (stopFailedAt && fogOff && msSince(stopFailedAt) >= kStopFailedMs) stopFailedAt = null;
+  showAlert();
 
   $("linkText").textContent = b.connected ? "BLE live" : "BLE " + b.link;
   $("linkPill").className = "pill " + (b.connected ? "pill-ok" : "pill-warn");
@@ -250,17 +359,10 @@ function renderStatus(d) {
 
   setStat("sFog", b.valid ? (b.fogging ? fogOnText(d) : "Off") : "…", b.fogging ? "on" : "");
   // Reflect running state on the START button (unless the user is mid-arm).
+  // Fog started elsewhere (a program or another client) while the user was mid-arm:
+  // drop the arm too, so a stale "CONFIRM START" can't swallow the next tap.
   fogRunning = b.valid && b.fogging;
-  if (armed && fogRunning) {
-    // Fog started elsewhere (a program or another client) while the user was
-    // mid-arm: drop the arm UI so a stale "CONFIRM START" can't swallow the next
-    // tap, and show RUNNING immediately.
-    disarm();
-  } else if (!armed) {
-    const sb = $("btnStart");
-    sb.textContent = fogRunning ? "RUNNING" : "START FOG";
-    sb.classList.toggle("running", fogRunning);
-  }
+  if (fogRunning || !startArm.armed()) startArm.reset();
   // Battery: the lower cell, with a ⚡ when the charger is connected.
   const bolt = b.charger ? " ⚡" : "";
   const battCls = !b.valid ? "" : b.charger ? "on" : b.batt_min < 20 ? "bad" : "";
@@ -297,18 +399,17 @@ function renderStatus(d) {
     const ap = w.bssid ? ` · AP ${w.bssid} ch ${w.channel} · ${w.rssi} dBm` : "";
     $("wifiState").textContent = w.mode + (w.portal ? " (portal)" : "") + ap;
     $("wifiIp").textContent = d.wifi.ip || "…";
-    if (d.wifi.host) $("curHost").textContent = "http://" + d.wifi.host + ".local";
+    if (w.host) {
+      $("curHost").textContent = "http://" + w.host + ".local";
+      $("setupHost").textContent = "http://" + w.host + ".local";
+    }
     setupMode = Boolean(w.ap_ip) && location.hostname === w.ap_ip;
     $("setupNotice").hidden = !setupMode;
   }
 
   if (d.program) {
     const p = d.program;
-    $("progState").textContent = p.running
-      ? `${p.phase} · pulse ${p.cycle}${p.repeats ? "/" + p.repeats : ""} · ${Math.ceil(
-          p.phase_remaining_ms / 1000
-        )}s`
-      : "idle";
+    $("progState").textContent = programText(p);
     // Why the last program ended, on its own line (not while one is running).
     const ended = $("progEnded");
     ended.textContent = PROGRAM_ENDED[p.last_stop] || "";
@@ -329,47 +430,106 @@ function renderStatus(d) {
     $("devTime").textContent = d.time.synced
       ? d.time.local + " (" + (d.time.tz || "") + ")"
       : "not synced yet";
+    if (d.time.tz_chosen === false && !setupMode && !(d.wifi && d.wifi.portal)) {
+      offerTimezoneOnce();
+    }
+  }
+  if (d.fw_build) {
+    $("fwState").textContent = "Installed build: " + d.fw_build +
+      (d.fw_confirmed === false
+        ? ". It is new and still being checked: keep Wraith powered for a minute, or the " +
+          "previous version comes back."
+        : "");
   }
 }
 
-// --- fog control (two-tap arm for START) ------------------------------------
-let armed = false;
-let armTimer;
-let fogRunning = false;
-function disarm() {
-  armed = false;
-  clearTimeout(armTimer);
-  const b = $("btnStart");
-  b.classList.remove("armed");
-  // Fall back to the live running/idle label rather than forcing "START FOG".
-  b.textContent = fogRunning ? "RUNNING" : "START FOG";
-  b.classList.toggle("running", fogRunning);
+function programText(p) {
+  if (!p.running) return "idle";
+  const left = Math.ceil(p.phase_remaining_ms / 1000) + "s";
+  // Fog was on when the program started: it goes off first, so that every pulse is
+  // a whole one.
+  if (p.cycle === 0) return "stopping fog first · " + left;
+  return `${p.phase} · pulse ${p.cycle}${p.repeats ? "/" + p.repeats : ""} · ${left}`;
 }
+
+// --- fog control (two-tap arm for START) ------------------------------------
+let fogRunning = false;
+
+// A button whose first tap arms it and whose second one confirms. The second tap of
+// an accidental double tap comes too soon to count, and Enter held down is one tap.
+const kArmMs = 4000;
+const kDoubleTapMs = 400;
+function twoTapButton(id, idleText) {
+  const button = $(id);
+  let armedAt = null;
+  let timer;
+  const reset = () => {
+    armedAt = null;
+    clearTimeout(timer);
+    button.classList.remove("armed");
+    button.textContent = idleText();
+  };
+  // True when this tap confirms.
+  const tap = () => {
+    if (armedAt === null) {
+      armedAt = moment();
+      button.classList.add("armed");
+      button.textContent = "CONFIRM START";
+      timer = setTimeout(reset, kArmMs);
+      return false;
+    }
+    if (performance.now() - armedAt.mono < kDoubleTapMs) return false;
+    const confirmed = msSince(armedAt) <= kArmMs;  // timers stand still while asleep
+    reset();
+    return confirmed;
+  };
+  button.addEventListener("keydown", (e) => {
+    if (e.repeat) e.preventDefault();
+  });
+  return { tap, reset, armed: () => armedAt !== null };
+}
+const startArm = twoTapButton("btnStart", () => {
+  $("btnStart").classList.toggle("running", fogRunning);
+  return fogRunning ? "RUNNING" : "START FOG";
+});
+const programArm = twoTapButton("btnProgStart", () => "START PROGRAM");
+
+// Counts STOP taps, so that a start confirmed before one is never sent after it.
+let stopTaps = 0;
+
+// Server-enforced arm: arm, then start within the server's window.
+async function startFog(path, body, done) {
+  const tapsBefore = stopTaps;
+  const a = await api("/api/fog/arm", "POST");
+  if (stopTaps !== tapsBefore) return;
+  if (!a.ok) return toastResult(a);
+  const r = await api(path, "POST", body);
+  if (stopTaps === tapsBefore) toastResult(r, done);
+}
+
+async function stopFog(path, done) {
+  ++stopTaps;
+  startArm.reset();
+  programArm.reset();
+  const r = await api(path, "POST");
+  stopFailedAt = r.ok ? null : moment();
+  if (r.queued) stopPending = true;
+  showAlert();
+  if (!r.ok) {
+    toast("STOP failed (" + (r.error || "?") + "): use the machine's own button", true);
+  } else if (r.queued) {
+    toast("The machine isn't connected: STOP goes out when it reconnects. " +
+          "To stop fog now, use its own button.", true);
+  } else {
+    toast(done);
+  }
+}
+
 $("btnStart").addEventListener("click", async () => {
   if (fogRunning) return;  // already running; use STOP, don't re-arm start
-  if (!armed) {
-    armed = true;
-    const b = $("btnStart");
-    b.classList.add("armed");
-    b.textContent = "CONFIRM START";
-    armTimer = setTimeout(disarm, 4000);
-    return;
-  }
-  disarm();
-  // Server-enforced arm: arm, then start within the server's window.
-  const a = await api("/api/fog/arm", "POST");
-  if (!a.ok) {
-    toast("Rejected: " + (a.error || "?"), true);
-    return;
-  }
-  const r = await api("/api/fog/start", "POST");
-  toast(r.ok ? "Fog starting" : "Rejected: " + (r.error || "?"), !r.ok);
+  if (startArm.tap()) await startFog("/api/fog/start", undefined, "Fog starting");
 });
-$("btnStop").addEventListener("click", async () => {
-  disarm();
-  const r = await api("/api/fog/stop", "POST");
-  toast(r.ok ? "Stop sent" : "Rejected: " + (r.error || "?"), !r.ok);
-});
+$("btnStop").addEventListener("click", () => stopFog("/api/fog/stop", "Stop sent"));
 
 // --- sliders (commit on release) --------------------------------------------
 // Update a slider from status, unless a just-committed value is still pending:
@@ -378,7 +538,7 @@ $("btnStop").addEventListener("click", async () => {
 function applySlider(id, outId, reportedVal, fmt) {
   const p = sliderPending[id];
   if (p) {
-    if (Math.abs(reportedVal - p.v) <= 1 || Date.now() > p.until) {
+    if (Math.abs(reportedVal - p.v) <= 1 || performance.now() > p.until) {
       delete sliderPending[id];  // confirmed, or grace expired -> resume syncing
     } else {
       return;  // keep showing the committed value
@@ -391,28 +551,29 @@ function applySlider(id, outId, reportedVal, fmt) {
 function wireSlider(id, outId, path, toValue = (v) => v, fmt = (v) => String(v)) {
   const el = $(id);
   const out = $(outId);
-  // Serialize sends so the device can never be left on a stale value: hold only
-  // the newest pending position and keep a single request in flight at a time.
-  // (The firmware likewise keeps only the latest value, so coalescing drops
-  // nothing.) This ordering — not a timer — is what makes the final value land,
-  // because fetch() completion order across connections isn't guaranteed.
-  let queued = null;   // newest value awaiting a live send, or null
+  // One request in flight at a time, always followed by the newest value: replies
+  // on different connections can finish in any order, so two at once could leave
+  // the device on the older one. (The firmware also keeps only the latest value.)
+  let queued = null;  // {v, released}: the newest value not sent yet, or null
   let sending = false;
 
-  async function send(v, silent) {
-    const r = await api(path, "POST", { value: toValue(v) });
-    if (!r.ok && !silent) toast("Rejected: " + (r.error || "?"), true);
-    return r;
-  }
-  // Drain queued live values newest-first, one request in flight at a time.
   async function flush() {
     if (sending) return;
     sending = true;
     try {
       while (queued !== null) {
-        const v = queued;
+        const { v, released } = queued;
         queued = null;
-        await send(v, true);  // live (drag) sends are silent to avoid toast spam
+        const r = await api(path, "POST", { value: toValue(v) });
+        // Only the value the slider was released on reports back; the ones sent
+        // while dragging would bury the page in messages.
+        if (!released || queued !== null) continue;
+        if (r.ok) {
+          sliderPending[id] = { v, until: performance.now() + kSliderGraceMs };
+        } else {
+          delete sliderPending[id];  // rejected: let status revert
+          toastResult(r);
+        }
       }
     } finally {
       sending = false;
@@ -432,18 +593,15 @@ function wireSlider(id, outId, path, toValue = (v) => v, fmt = (v) => String(v))
   el.addEventListener("input", () => {
     const v = Number(el.value);
     out.textContent = fmt(v);
-    queued = v;  // coalesce to the newest position
+    queued = { v, released: false };
     flush();
   });
-  el.addEventListener("change", async () => {
+  el.addEventListener("change", () => {
     dragging = false;
-    const shown = Number(el.value);
-    sliderPending[id] = { v: shown, until: Date.now() + 3000 };  // hold until confirmed
-    queued = null;  // supersede any queued drag value; the final send wins
-    // Let an in-flight live send finish so the final POST is genuinely last.
-    while (sending) await new Promise((r) => setTimeout(r, 0));
-    const r = await send(shown, false);  // final, authoritative, reports rejection
-    if (!r.ok) delete sliderPending[id];  // rejected: let status revert
+    const v = Number(el.value);
+    sliderPending[id] = { v, until: performance.now() + kApiTimeoutMs };  // until it is answered
+    queued = { v, released: true };
+    flush();
   });
 }
 // Density is shown as 0-100% but the wire protocol wants 8000-40000.
@@ -460,15 +618,6 @@ document.querySelectorAll(".chip").forEach((chip) => {
     $("progRep").value = chip.dataset.rep;
   });
 });
-let progArmed = false;
-let progArmTimer;
-function disarmProg() {
-  progArmed = false;
-  clearTimeout(progArmTimer);
-  const b = $("btnProgStart");
-  b.classList.remove("armed");
-  b.textContent = "START PROGRAM";
-}
 // Repeats must be explicit: a blank field must not silently mean 0 (= run until
 // stopped / the 2 h cap).
 function readRepeats() {
@@ -478,339 +627,18 @@ function readRepeats() {
 }
 $("btnProgStart").addEventListener("click", async () => {
   if (readRepeats() === null) {
-    disarmProg();
+    programArm.reset();
     return toast("Set Repeats (0 = until stopped)", true);
   }
-  if (!progArmed) {
-    progArmed = true;
-    const b = $("btnProgStart");
-    b.classList.add("armed");
-    b.textContent = "CONFIRM START";
-    progArmTimer = setTimeout(disarmProg, 4000);
-    return;
-  }
-  disarmProg();
+  if (!programArm.tap()) return;
   // A program ignites fog, so it needs the server-side arm first.
-  const a = await api("/api/fog/arm", "POST");
-  if (!a.ok) {
-    toast("Rejected: " + (a.error || "?"), true);
-    return;
-  }
-  const body = {
+  await startFog("/api/program/start", {
     on_sec: Number($("progOn").value) || 5,
     off_sec: Number($("progOff").value) || 5,
     repeats: readRepeats(),
-  };
-  const r = await api("/api/program/start", "POST", body);
-  toast(r.ok ? "Program running" : "Rejected: " + (r.error || "?"), !r.ok);
+  }, "Program running");
 });
-$("btnProgStop").addEventListener("click", async () => {
-  disarmProg();
-  const r = await api("/api/program/stop", "POST");
-  toast(r.ok ? "Program stopped" : "Rejected: " + (r.error || "?"), !r.ok);
-});
-
-// --- machines ----------------------------------------------------------------
-// Build a two-column <li> from untrusted text WITHOUT innerHTML (the machine
-// name and SSID come from the radio and must never be parsed as HTML).
-function listRow(primaryText, metaText, rightText) {
-  const li = document.createElement("li");
-  const left = document.createElement("span");
-  left.textContent = primaryText;
-  if (metaText) {
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.textContent = metaText;
-    left.appendChild(meta);
-  }
-  const right = document.createElement("span");
-  right.className = "meta";
-  right.textContent = rightText;
-  li.appendChild(left);
-  li.appendChild(right);
-  return li;
-}
-
-function emptyRow(text) {
-  const li = document.createElement("li");
-  li.className = "meta";
-  li.textContent = text;
-  return li;
-}
-
-async function loadMachines() {
-  const d = await api("/api/machines");
-  const ul = $("machineList");
-  ul.replaceChildren();
-  (d.machines || []).forEach((m) => {
-    const li = listRow(m.name || "(unnamed)", m.mac, (m.rssi ?? "") + " dBm");
-    if (m.mac === d.target) li.classList.add("selected");
-    li.addEventListener("click", async () => {
-      const r = await api("/api/machine/select", "POST", { mac: m.mac });
-      toast(r.ok ? "Machine selected" : "Rejected: " + (r.error || "?"), !r.ok);
-      loadMachines();
-    });
-    ul.appendChild(li);
-  });
-  if (!ul.children.length) ul.appendChild(emptyRow("No machines found yet…"));
-}
-$("btnMachineScan").addEventListener("click", loadMachines);
-$("btnMachineDisconnect").addEventListener("click", async () => {
-  if (!confirm("Disconnect and clear the bound machine?")) return;
-  const r = await api("/api/machine/disconnect", "POST");
-  toast(r.ok ? "Disconnected" : "Failed: " + (r.error || "?"), !r.ok);
-  loadMachines();
-});
-// One-way: nothing over BLE has switched the machine back on so far.
-$("btnMachinePowerOff").addEventListener("click", async () => {
-  if (!confirm("Power off the fog machine? Only its own button can switch it on again.")) return;
-  const r = await api("/api/machine/power_off", "POST");
-  toast(
-    r.ok ? "Power-off queued; the machine should switch off within about 10 s" : "Failed: " + (r.error || "?"),
-    !r.ok
-  );
-});
-
-// --- wi-fi -------------------------------------------------------------------
-// One bounded scan-poll chain at a time, and only while Settings is open: the
-// device can report "scanning" for a while (e.g. mid-connect), and an unbounded
-// poll per Settings visit would pile requests onto the device.
-const kScanPollMs = 1500;
-const kScanPollMax = 20; // ~30 s
-let scanGen = 0;
-async function scanWifi(force = false, gen = ++scanGen, polls = 0) {
-  const d = await api("/api/wifi/scan" + (force ? "?force=1" : ""));
-  if (gen !== scanGen) return; // superseded by a newer scan request
-  const ul = $("wifiList");
-  if (d.busy && !(d.networks || []).length) {
-    // The device won't scan while fog runs (shared radio with the BLE link).
-    ul.replaceChildren(emptyRow("Scanning paused while fog is running"));
-    return;
-  }
-  if (d.scanning) {
-    if (polls >= kScanPollMax || !$("tab-settings").classList.contains("active")) {
-      ul.replaceChildren(emptyRow("Still scanning. Tap Scan to check again"));
-      return;
-    }
-    ul.replaceChildren(emptyRow("Scanning… (may briefly drop the connection)"));
-    setTimeout(() => scanWifi(false, gen, polls + 1), kScanPollMs);
-    return;
-  }
-  ul.replaceChildren();
-  (d.networks || []).forEach((n) => {
-    const li = listRow((n.ssid || "") + (n.secure ? " 🔒" : ""), "",
-                       (n.rssi ?? "") + " dBm");
-    li.addEventListener("click", () => ($("wifiSsid").value = n.ssid));
-    ul.appendChild(li);
-  });
-  if (!ul.children.length) {
-    ul.appendChild(emptyRow("No networks. Tap Scan, or type your SSID below"));
-  }
-}
-$("btnWifiScan").addEventListener("click", () => scanWifi(true));
-$("btnWifiConnect").addEventListener("click", async () => {
-  const ssid = $("wifiSsid").value.trim();
-  if (!ssid) return toast("Enter an SSID", true);
-  const r = await api("/api/wifi/connect", "POST", { ssid, pass: $("wifiPass").value });
-  toast(r.ok ? "Connecting; the device may change IP" : "Rejected: " + (r.error || "?"), !r.ok);
-});
-$("btnWifiForget").addEventListener("click", async () => {
-  if (!confirm(
-      "Forget the saved Wi-Fi and restart in setup mode?\n\n" +
-      "Then join the open wraith-… network to choose a network again. " +
-      "Other settings are kept.")) return;
-  const r = await api("/api/wifi/forget", "POST");
-  toast(r.ok ? "Restarting in setup mode: join the wraith-… network" : "Failed: " + (r.error || "?"), !r.ok);
-});
-
-$("faultDismiss").addEventListener("click", () => {
-  setDismissedReport($("faultBanner").dataset.word || "");
-  $("faultBanner").hidden = true;
-});
-
-// --- mqtt / home assistant ---------------------------------------------------
-// Saves of stored settings (time limit, MQTT, hostname, time) stay disabled until the
-// stored settings have loaded into it: saving a half-filled form would wipe
-// stored values (an empty username also drops the saved MQTT password).
-const kConfigSaveButtons = ["btnRunLimitSave", "btnMqttSave", "btnHostSave", "btnTimeSave"];
-function setConfigSavesEnabled(on) {
-  kConfigSaveButtons.forEach((id) => ($(id).disabled = !on));
-}
-
-// Show only the fields the chosen transport uses: the WebSocket path for ws /
-// wss, the CA certificate + host-name option for the TLS ones.
-const kTlsTransports = ["mqtts", "wss"];
-const kWebSocketTransports = ["ws", "wss"];
-function updateMqttTransportFields() {
-  const t = $("mqttTransport").value;
-  $("mqttPath").hidden = !kWebSocketTransports.includes(t);
-  const tls = kTlsTransports.includes(t);
-  ["mqttCa", "mqttClearCaRow", "mqttSkipCnRow"].forEach((id) => ($(id).hidden = !tls));
-}
-$("mqttTransport").addEventListener("change", () => {
-  // Swap the well-known default port when moving between plain and TLS MQTT.
-  const t = $("mqttTransport").value;
-  const port = $("mqttPort");
-  if (t === "mqtts" && port.value === "1883") port.value = "8883";
-  if (t === "mqtt" && port.value === "8883") port.value = "1883";
-  updateMqttTransportFields();
-});
-
-async function loadConfig() {
-  setConfigSavesEnabled(false);
-  const c = await api("/api/config");
-  if (!c.mqtt) {
-    toast("Couldn't load settings" + (c.error ? " (" + c.error + ")" : "") +
-          "; reopen Settings to retry", true);
-    return;
-  }
-  $("mqttEnabled").checked = c.mqtt.enabled;
-  $("mqttHost").value = c.mqtt.host || "";
-  $("mqttPort").value = c.mqtt.port || 1883;
-  $("mqttUser").value = c.mqtt.user || "";
-  $("mqttTopic").value = c.mqtt.base_topic || "wraith";
-  $("mqttIgnite").checked = c.mqtt.allow_remote_ignition;
-  $("devicePass").placeholder = c.device_password_set
-    ? "Device password (to allow remote START)"
-    : "Choose a device password (8-64 characters), needed to allow remote START";
-  if (!c.mqtt.tls_supported) {
-    // This firmware build has no TLS (not enough RAM on this board): don't offer it.
-    [...$("mqttTransport").options]
-      .filter((o) => kTlsTransports.includes(o.value))
-      .forEach((o) => o.remove());
-  }
-  $("mqttTransport").value = c.mqtt.transport || "mqtt";
-  $("mqttPath").value = c.mqtt.path || "/mqtt";
-  // The CA is never sent back either; say whether one is stored.
-  $("mqttCa").value = "";
-  $("mqttCa").placeholder = c.mqtt.has_ca
-    ? "CA certificate saved (paste a new one to replace)"
-    : "Broker CA certificate (PEM), required for TLS";
-  $("mqttClearCa").checked = false;
-  $("mqttSkipCn").checked = !!c.mqtt.skip_hostname_check;
-  updateMqttTransportFields();
-  // The password is never sent back; say plainly whether one is stored.
-  $("mqttPass").value = "";
-  $("mqttPass").placeholder = c.mqtt.has_password
-    ? "Password saved (leave blank to keep)"
-    : "Password (none saved)";
-  if (c.run_limit_min !== undefined) $("runLimit").value = c.run_limit_min;
-  if (c.timezone !== undefined) $("tz").value = c.timezone;
-  if (c.ntp_server !== undefined) $("ntp").value = c.ntp_server;
-  if (c.hostname !== undefined) $("hostname").value = c.hostname;
-  setConfigSavesEnabled(true);
-}
-$("btnRunLimitSave").addEventListener("click", async () => {
-  const r = await api("/api/fog/limit", "POST", { minutes: Number($("runLimit").value) });
-  toast(r.ok ? "Time limit saved" : "Rejected: " + (r.error || "?"), !r.ok);
-});
-$("btnHostSave").addEventListener("click", async () => {
-  const r = await api("/api/hostname", "POST", { hostname: $("hostname").value.trim() });
-  if (!r.ok) return toast("Rejected: " + (r.error || "?"), true);
-  // The device only accepts its CURRENT name as a Host, so a page opened via the
-  // old <name>.local must move to the new one (after mDNS re-registers).
-  const here = location.hostname.toLowerCase();
-  const next = (r.hostname || "") + ".local";
-  // Only follow a well-formed label (the server sanitises to this too), so a
-  // tampered response can't navigate the page off-device.
-  const validLabel = /^[a-z0-9-]{1,32}$/.test(r.hostname || "");
-  if (validLabel && here.endsWith(".local") && here !== next) {
-    toast("Hostname saved; moving to " + next);
-    setTimeout(() => (location.href = "http://" + next + "/"), 1500);
-    return;
-  }
-  toast("Hostname saved");
-  setTimeout(() => api("/api/status").then(renderStatus), 500);
-});
-$("btnTimeSave").addEventListener("click", async () => {
-  const body = {
-    timezone: $("tz").value.trim() || "GMT0",
-    ntp_server: $("ntp").value.trim() || "pool.ntp.org",
-  };
-  const r = await api("/api/time", "POST", body);
-  toast(r.ok ? "Time settings saved" : "Rejected: " + (r.error || "?"), !r.ok);
-});
-$("btnTzGuess").addEventListener("click", async () => {
-  const r = await api("/api/time/guess", "POST");
-  toast(r.ok ? "Guessing timezone from IP…" : "Rejected: " + (r.error || "?"), !r.ok);
-  if (r.ok) setTimeout(loadConfig, 2500);  // refresh the field once guessed
-});
-$("btnMqttSave").addEventListener("click", async () => {
-  const body = {
-    enabled: $("mqttEnabled").checked,
-    host: $("mqttHost").value.trim(),
-    port: Number($("mqttPort").value) || 1883,
-    user: $("mqttUser").value,
-    pass: $("mqttPass").value,
-    base_topic: $("mqttTopic").value.trim() || "wraith",
-    allow_remote_ignition: $("mqttIgnite").checked,
-    transport: $("mqttTransport").value,
-    path: $("mqttPath").value.trim() || "/mqtt",
-    ca_pem: $("mqttCa").value.trim(), // blank = keep the saved CA
-    clear_ca: $("mqttClearCa").checked,
-    skip_hostname_check: $("mqttSkipCn").checked,
-    // Only checked when allowing remote START (or changing broker while it is
-    // allowed). With none set yet, the one typed here becomes the device password.
-    device_password: $("devicePass").value,
-  };
-  const r = await api("/api/mqtt", "POST", body);
-  $("devicePass").value = "";
-  if (r.ok && r.password_cleared) {
-    // Host or user changed, or TLS was dropped or its trust relaxed, with the
-    // password left blank: the old password was deliberately not carried over.
-    toast("Saved, rebooting. The stored password was cleared (host, user or TLS changed): re-enter it", true);
-  } else if (r.ok) {
-    toast("Saved, rebooting…"); // the device reboots itself to apply
-  } else {
-    toast("Rejected: " + (r.error || "?"), true);
-  }
-});
-
-// --- OTA (with progress) -----------------------------------------------------
-async function readText(file) {
-  return file ? (await file.text()).replace(/\s+/g, "") : "";
-}
-$("otaForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const file = $("otaFile").files[0];
-  if (!file) return toast("Choose a .bin file", true);
-  const sig = await readText($("otaSig").files[0]);
-  const url = "/api/ota" + (sig ? "?sig=" + encodeURIComponent(sig) : "");
-  const fd = new FormData();
-  fd.append("firmware", file);
-  const prog = $("otaProgress");
-  prog.hidden = false;
-  const xhr = new XMLHttpRequest();
-  xhr.open("POST", url);
-  // Required by the server on every mutation (CSRF guard), uploads included.
-  xhr.setRequestHeader("X-Requested-With", "fogger");
-  xhr.upload.onprogress = (ev) => {
-    if (ev.lengthComputable) prog.value = (ev.loaded / ev.total) * 100;
-  };
-  xhr.onload = () => {
-    const ok = xhr.status === 200;
-    let msg = ok ? "Flashed, rebooting…" : "Update failed";
-    try {
-      const r = JSON.parse(xhr.responseText);
-      if (!r.ok && r.error) msg = "Update failed: " + r.error;
-    } catch (_) {}
-    toast(msg, !ok);
-  };
-  xhr.onerror = () => toast("Upload error", true);
-  xhr.send(fd);
-});
-
-// --- maintenance -------------------------------------------------------------
-$("btnReboot").addEventListener("click", async () => {
-  if (!confirm("Reboot the controller?")) return;
-  await api("/api/reboot", "POST");
-  toast("Rebooting…");
-});
-$("btnFactory").addEventListener("click", async () => {
-  if (!confirm("Erase all settings and reboot?")) return;
-  await api("/api/factory_reset", "POST");
-  toast("Factory reset, rebooting…");
-});
+$("btnProgStop").addEventListener("click", () => stopFog("/api/program/stop", "Program stopped"));
 
 // --- boot --------------------------------------------------------------------
 connectWs();

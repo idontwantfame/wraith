@@ -26,7 +26,7 @@ echo
 echo "Private key: $(pwd)/$KEY   (keep offline, do not commit)"
 echo "Public key:  $(pwd)/$PUB"
 echo
-echo "Paste this into firmware/src/ota_signing.h as kOtaPublicKeyPem:"
+echo "Paste this into src/ota_signing.h as kOtaPublicKeyPem:"
 echo "----------------------------------------------------------------"
 awk '{ printf "    \"%s\\n\"\n", $0 }' "$PUB"
 echo "----------------------------------------------------------------"

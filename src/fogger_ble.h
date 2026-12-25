@@ -8,7 +8,11 @@
 // arrive from other tasks (e.g. the async web server). Telemetry is guarded by a
 // portMUX critical section; the live target by a FreeRTOS mutex; command requests
 // are lock-free atomic intents. The disconnect callback only raises a flag. All
-// GATT writes and link-state changes happen on loop(), the single owner.
+// GATT writes and link-state changes happen on loop(), the single owner; the one
+// exception is dropStuckLink(), which another task calls when a write hangs.
+//
+// Two source files: fogger_ble.cpp owns the link, fogger_commands.cpp the
+// commands and the rules that end fog.
 #pragma once
 
 #include <Arduino.h>
@@ -20,6 +24,7 @@
 
 #include "fogger_protocol.h"
 #include "run_limit.h"
+#include "stop_confirm.h"
 
 namespace fogger {
 
@@ -38,7 +43,8 @@ struct FoggerSnapshot {
                               // 2 s), else the last advertisement; 0 if unknown
   uint32_t lastStatusMs = 0;  // millis() when the last valid frame arrived, 0 if never
   uint32_t framesParsed = 0;  // total valid status frames since begin()
-  uint32_t runRemainingMs = 0;  // until the run limit stops this fog run; 0 = no run
+  uint32_t runRemainingMs = 0;  // until the run limit stops this fog run; 0 = no run,
+                                // or the limit is reached and its STOP not sent yet
   StatusFrame status;         // last parsed telemetry (see .valid)
 };
 
@@ -54,6 +60,17 @@ struct DiscoveredMachine {
   std::string name;
   int rssi = 0;
   uint32_t lastSeenMs = 0;  // millis() of the latest advertisement (eviction)
+};
+
+// What loop() should write next. START and STOP share one atomic, so the last
+// writer wins even when requests interleave across tasks.
+enum class RunIntent : uint8_t { kNone, kStart, kStop };
+
+// Answer to setTarget().
+enum class TargetResult : uint8_t {
+  kAccepted,     // applied on loop(), after a STOP to the machine we leave
+  kStopPending,  // refused: the current machine still has to get a STOP
+  kUnavailable,  // not started
 };
 
 // One BLE link to one machine. Not copyable (owns NimBLE resources).
@@ -81,7 +98,8 @@ class FoggerBle {
   // whether the link is currently up, but a latched STOP is still delivered as
   // soon as the link is (re)established. START/STOP are mutually exclusive (the
   // later one wins); density/fan keep only the latest value (coalesced), so a
-  // slider drag cannot starve a STOP.
+  // slider drag cannot starve a STOP. A STOP is sent again if the machine still
+  // reports output afterwards (stop_confirm.h).
   bool requestFogStart();
   bool requestFogStop();
   bool requestDensity(uint32_t density);
@@ -110,10 +128,19 @@ class FoggerBle {
   // True while the GATT link to the machine is up.
   bool connected() const { return link_.load() == LinkState::kConnected; }
 
-  // True from a link drop while the machine was fogging until the STOP latched
-  // for it has been written (the machine may still be spraying unseen).
+  // True from a link drop while the machine was, or may have been, fogging until
+  // the STOP latched for it has been written (it may still be spraying unseen).
   // Thread-safe.
   bool stopOwed() const { return fogStopOwed_.load(); }
+
+  // True while the machine may be fogging because of us, whether or not a status
+  // frame shows it: from just before a START is written until a STOP has been.
+  // Thread-safe.
+  bool fogExpected() const { return fogCommanded_.load() || stopOwed(); }
+
+  // True while a STOP waits for the link to the current machine to come back.
+  // Thread-safe.
+  bool stopPending() const;
 
   // Invoked from loop() after each new valid status frame (not from the BLE
   // callback), so handlers may do non-trivial work safely.
@@ -124,11 +151,19 @@ class FoggerBle {
 
   // Bind to a different machine at runtime (the caller persists it). Forces a
   // reconnect to the new target; an empty mac means discover-only (no connect).
+  // The current machine gets a STOP first, and the switch waits until that is
+  // written. While its link is down with a STOP pending the switch is refused,
+  // unless `abandonStop` says to give that STOP up.
   // Safe to call from any task: the change is applied on the loop() thread.
-  bool setTarget(const std::string& mac);
+  TargetResult setTarget(const std::string& mac, bool abandonStop = false);
 
   // The live target MAC. Thread-safe (guarded; read from the web task).
   std::string targetMac() const;
+
+  // Call regularly from a task other than loop(): drops the link when a GATT
+  // operation has blocked loop() for too long. A bridge that stops answering
+  // would otherwise hold it, and with it every STOP, for the stack's 30 s.
+  void dropStuckLink();
 
   // --- Internal hooks for NimBLE callback shims (public for the shim classes,
   // not part of the intended caller API). ---
@@ -144,13 +179,22 @@ class FoggerBle {
   void connectToFound();
   bool discoverCharacteristics();
   void applyPendingTarget();                 // consume a setTarget() from loop()
+  bool readyToSwitch(bool abandonStop);      // true once the current machine may be left
   void applyTarget(const std::string& mac);  // loop()-thread target switch
-  void stopBeforeDrop();                     // write STOP before abandoning a live link
+  bool stopBeforeDrop();                     // write STOP before abandoning a live link
   void handleDisconnect();                   // link teardown (loop() thread only)
+  void goLive();                             // a new link is up: STOP first (loop only)
+  void dropAdjustIntents();                  // forget density/fan/power-off requests
   void serviceCommands();                    // write latched intents (loop only)
+  bool servicePowerOff();                    // each: false = nothing else this pass
+  bool serviceStop();
+  bool serviceAdjust(bool held);
+  void serviceStart();
   void enforceRunLimit();                    // latch STOP at the run limit (loop only)
   void onStopDelivered();                    // bookkeeping after any STOP write (loop only)
   void pollLinkRssi(uint32_t now);           // refresh rssi_ from the live link (loop only)
+  // Replace one latched intent by another, unless a newer one has replaced it.
+  void swapIntent(RunIntent from, RunIntent to) { runIntent_.compare_exchange_strong(from, to); }
   bool writeFrame(const uint8_t* buf, size_t len);  // one GATT write
   void recordDiscovered(const std::string& mac, const std::string& name, int rssi);
   bool powerOffHeld() const;  // a recent power-off still refuses START/adjust
@@ -169,16 +213,18 @@ class FoggerBle {
   uint32_t publishedFrames_ = 0;  // framesParsed_ already handed to statusCb_
 
   // Latched command intents, serviced in loop() (GATT writes only from loop()).
-  // START and STOP are a single atomic (kRun* in the .cpp) so the last writer
-  // wins even when requests interleave across tasks; STOP is retried until it
-  // writes. Density/fan keep only the latest value. A START/density/fan is only
-  // latched while connected; a STOP latches unconditionally (fires on reconnect).
-  std::atomic<uint8_t> runIntent_{0};  // kRunNone / kRunStart / kRunStop
+  // STOP is retried until it writes. Density/fan keep only the latest value. A
+  // START/density/fan is only latched while connected; a STOP latches
+  // unconditionally (fires on reconnect).
+  std::atomic<RunIntent> runIntent_{RunIntent::kNone};
   std::atomic<uint32_t> runIntentAtMs_{0};  // when a START was latched (write TTL)
   std::atomic<bool> densReq_{false};
   std::atomic<bool> fanReq_{false};
   std::atomic<bool> startsInhibited_{false};  // set once by inhibitStarts()
   std::atomic<bool> fogStopOwed_{false};      // see stopOwed()
+  std::atomic<bool> fogCommanded_{false};     // see fogExpected()
+  bool stoppedForDrop_ = false;  // STOP written just before we drop the link (loop only)
+  StopConfirm stopConfirm_;      // did the last STOP take effect? (loop only)
   std::atomic<bool> powerOffReq_{false};      // see requestPowerOff()
   std::atomic<uint32_t> powerOffAtMs_{0};     // when it was requested (write TTL)
   // millis() until which START/adjust are refused after a power-off; 0 = none.
@@ -192,6 +238,9 @@ class FoggerBle {
   bool runExpired_ = false;  // limit reached, STOP not delivered yet (logged once)
   std::atomic<uint32_t> runLimitMs_{runLimitMs(kRunLimitDefaultMinutes)};
   std::atomic<uint32_t> runRemainingMs_{0};
+
+  // millis() by which the GATT operation in progress must be done; 0 = none.
+  std::atomic<uint32_t> gattDeadlineMs_{0};
 
   // Set by the NimBLE host task's disconnect callback; the real cleanup runs on
   // loop() so loop-owned state has a single writer.
@@ -208,6 +257,7 @@ class FoggerBle {
   std::string foundAddr_;         // address a scan matched (to connect to)
   std::string pendingTarget_;     // a setTarget() awaiting loop() application
   bool hasPendingTarget_ = false;
+  bool abandonStop_ = false;      // with it: don't wait for a STOP to the old machine
 
   // Shared telemetry, written by the notify callback (NimBLE task), read by
   // snapshot(). portMUX is used because the writer path must stay allocation-

@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include <cctype>
+#include <utility>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -79,6 +80,15 @@ class WriteLock {
   void* m_;
 };
 
+// Store a string, or remove the key when it is empty (loadCache() then yields the
+// default). Preferences::putString() returns 0 both for an empty value and for a
+// failed write, so clearing through it would report success even when the old
+// value, a password say, is still there.
+bool storeString(Preferences& prefs, const char* key, const std::string& value) {
+  if (value.empty()) return !prefs.isKey(key) || prefs.remove(key);
+  return prefs.putString(key, value.c_str()) != 0;
+}
+
 // MQTT settings as a whole (defence in depth: the web layer validates too). The
 // base topic is spliced into publish/subscribe filters, so it is re-checked here
 // to keep any future caller from reintroducing a wildcard subscription.
@@ -136,11 +146,15 @@ std::string Config::timezone() const {
   return cache_.timezone;
 }
 
+bool Config::timezoneChosen() const {
+  Lock lock(mutex_);
+  return cache_.timezoneChosen;
+}
+
 bool Config::setDevicePassword(const std::string& password) {
   if (!open_ || password.size() > kMaxDevicePw) return false;
   WriteLock wlock(writeMux_);
-  // putString returns 0 for an empty value (a valid "clear").
-  if (prefs_.putString(kKeyDevPw, password.c_str()) == 0 && !password.empty()) return false;
+  if (!storeString(prefs_, kKeyDevPw, password)) return false;
   Lock lock(mutex_);
   cache_.devicePassword = password;
   return true;
@@ -182,7 +196,7 @@ void Config::loadCache() {
   d.devicePassword = str(kKeyDevPw, "");
   d.minBuild = prefs_.isKey(kKeyMinBuild) ? prefs_.getUInt(kKeyMinBuild) : 0;
   Lock lock(mutex_);
-  cache_ = d;
+  cache_ = std::move(d);
 }
 
 bool Config::bumpMinBuild(uint32_t build) {
@@ -201,7 +215,7 @@ bool Config::bumpMinBuild(uint32_t build) {
 bool Config::setTargetMac(const std::string& mac) {
   if (!open_ || !isValidMac(mac)) return false;
   WriteLock wlock(writeMux_);
-  if (prefs_.putString(kKeyMac, mac.c_str()) == 0 && !mac.empty()) return false;
+  if (!storeString(prefs_, kKeyMac, mac)) return false;
   Lock lock(mutex_);
   cache_.targetMac = mac;
   return true;
@@ -220,10 +234,7 @@ bool Config::setWifi(const std::string& ssid, const std::string& pass) {
   if (!open_) return false;
   if (ssid.size() > kMaxSsid || pass.size() > kMaxPass) return false;
   WriteLock wlock(writeMux_);
-  // putString returns 0 for an empty value (a valid "clear"), so only treat 0
-  // as failure when we actually wrote a non-empty string.
-  if ((prefs_.putString(kKeySsid, ssid.c_str()) == 0 && !ssid.empty()) ||
-      (prefs_.putString(kKeyPass, pass.c_str()) == 0 && !pass.empty())) {
+  if (!storeString(prefs_, kKeySsid, ssid) || !storeString(prefs_, kKeyPass, pass)) {
     loadCache();  // partial write: resync the cache with NVS
     return false;
   }
@@ -242,32 +253,36 @@ bool Config::setMqtt(const MqttSettings& in) {
   if (!mqttSettingsValid(m)) return false;
 
   WriteLock wlock(writeMux_);
-  std::string storedCa;
+  MqttSettings stored;
   {
     Lock lock(mutex_);
-    storedCa = cache_.mqtt.caPem;
+    stored = cache_.mqtt;
   }
-  // An empty value removes the key (loadCache() then yields "" for it), so a
-  // failed clear (e.g. "remove the CA") is reported instead of silently kept.
-  auto putStr = [&](const char* key, const std::string& v) {
-    if (v.empty()) return !prefs_.isKey(key) || prefs_.remove(key);
-    return prefs_.putString(key, v.c_str()) != 0;
+  // The keys are written one by one, and a flash error or a power cut can end that
+  // anywhere. Order them so that what is left can only be LESS permissive: first
+  // take away the ignition flag, and the password if it belongs to another broker
+  // account; grant both only after everything else. Otherwise a new broker could
+  // boot with the old "allowed" flag, or be sent the old broker's password.
+  const bool newAccount = !sameBrokerAccount(stored, m);
+  const bool newScope = !sameIgnitionScope(stored, m);
+  const auto putStr = [this](const char* key, const std::string& v) {
+    return storeString(prefs_, key, v);
   };
-  // Order the ignition flag so a partial write failure can only leave NVS LESS
-  // permissive: revoke before touching the broker keys, grant only after them
-  // (otherwise a new broker could boot with the old "allowed" flag).
   const bool persisted = [&] {
-    if (!m.allowRemoteIgnition && prefs_.putBool(kKeyAllowIgn, false) == 0) return false;
+    if ((!m.allowRemoteIgnition || newScope) && prefs_.putBool(kKeyAllowIgn, false) == 0) {
+      return false;
+    }
+    if (newAccount && !putStr(kKeyMqttPass, "")) return false;
     if (prefs_.putBool(kKeyMqttEn, m.enabled) == 0) return false;
     if (!putStr(kKeyMqttHost, m.host)) return false;
     if (prefs_.putUShort(kKeyMqttPort, m.port) == 0) return false;
     if (!putStr(kKeyMqttTransport, m.transport)) return false;
     if (!putStr(kKeyMqttPath, m.path)) return false;
     if (!putStr(kKeyMqttUser, m.user)) return false;
-    if (!putStr(kKeyMqttPass, m.pass)) return false;
     if (!putStr(kKeyMqttTopic, m.baseTopic)) return false;
-    if (m.caPem != storedCa && !putStr(kKeyMqttCa, m.caPem)) return false;  // ~2 KB
+    if (m.caPem != stored.caPem && !putStr(kKeyMqttCa, m.caPem)) return false;  // ~2 KB
     if (prefs_.putBool(kKeyMqttNoCn, m.skipHostnameCheck) == 0) return false;
+    if (!putStr(kKeyMqttPass, m.pass)) return false;
     if (m.allowRemoteIgnition && prefs_.putBool(kKeyAllowIgn, true) == 0) return false;
     return true;
   }();
@@ -279,7 +294,7 @@ bool Config::setMqtt(const MqttSettings& in) {
   }
 
   Lock lock(mutex_);
-  cache_.mqtt = m;
+  cache_.mqtt = std::move(m);
   return true;
 }
 
@@ -288,7 +303,6 @@ bool Config::setTime(const std::string& timezone, const std::string& ntpServer) 
   const std::string tz = timezone.empty() ? kDefaultTz : timezone;
   const std::string ntp = ntpServer.empty() ? "pool.ntp.org" : ntpServer;
   WriteLock wlock(writeMux_);
-  ++timeGen_;  // any in-flight IP guess is now stale, even if a write fails
   if (prefs_.putString(kKeyTz, tz.c_str()) == 0 ||
       prefs_.putString(kKeyNtp, ntp.c_str()) == 0 ||
       prefs_.putBool(kKeyTzChosen, true) == 0) {
@@ -298,23 +312,6 @@ bool Config::setTime(const std::string& timezone, const std::string& ntpServer) 
   Lock lock(mutex_);
   cache_.timezone = tz;
   cache_.ntpServer = ntp;
-  cache_.timezoneChosen = true;
-  return true;
-}
-
-uint32_t Config::timeGeneration() const { return timeGen_.load(); }
-
-bool Config::applyGuessedTimezone(const std::string& timezone,
-                                  uint32_t expectedGeneration) {
-  if (!open_ || timezone.empty()) return false;
-  WriteLock wlock(writeMux_);
-  // Checked under the writer lock, so no setTime() can slip in before the write.
-  if (timeGen_.load() != expectedGeneration) return false;  // user saved meanwhile
-  if (prefs_.putString(kKeyTz, timezone.c_str()) == 0) return false;
-  // A guess counts as chosen: the boot auto-guess stays one-shot.
-  if (prefs_.putBool(kKeyTzChosen, true) == 0) return false;
-  Lock lock(mutex_);
-  cache_.timezone = timezone;
   cache_.timezoneChosen = true;
   return true;
 }
@@ -332,7 +329,7 @@ bool Config::setHostname(const std::string& hostname) {
   while (!clean.empty() && clean.front() == '-') clean.erase(clean.begin());
   while (!clean.empty() && clean.back() == '-') clean.pop_back();
   WriteLock wlock(writeMux_);
-  if (prefs_.putString(kKeyHost, clean.c_str()) == 0 && !clean.empty()) return false;
+  if (!storeString(prefs_, kKeyHost, clean)) return false;
   Lock lock(mutex_);
   cache_.hostname = clean;  // "" => caller falls back to the auto name
   return true;
@@ -356,7 +353,6 @@ bool Config::factoryReset() {
   // Reload from NVS so the cache shows exactly what is stored: defaults after a
   // good clear, the surviving values after a partial one.
   loadCache();
-  ++timeGen_;  // time settings were reset; drop any in-flight IP guess
   return ok;
 }
 

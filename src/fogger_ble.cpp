@@ -1,4 +1,5 @@
-// fogger_ble.cpp — NimBLE central implementation. See fogger_ble.h.
+// fogger_ble.cpp — the BLE link: scan, connect, discover, telemetry, teardown.
+// The commands are in fogger_commands.cpp. See fogger_ble.h.
 //
 // API target: NimBLE-Arduino 2.x (required by Arduino-ESP32 3.x / IDF 5.x).
 #include "fogger_ble.h"
@@ -15,20 +16,13 @@
 namespace fogger {
 namespace {
 
-constexpr size_t kMaxCmdBytes = 8;       // longest writes: density and power-off (7)
 constexpr uint32_t kScanRestartMs = 12000;  // re-arm scan if nothing is found
 constexpr uint32_t kRssiPollMs = 2000;      // live-link signal refresh while connected
 constexpr bool kWriteWithResponse = true;   // protocol uses Write Request
-
-// Mutually-exclusive run intent (single atomic so the last writer wins).
-constexpr uint8_t kRunNone = 0;
-constexpr uint8_t kRunStart = 1;
-constexpr uint8_t kRunStop = 2;
-constexpr uint32_t kStartWriteTtlMs = 3000;  // drop a START that can't be written in time
-constexpr int kStopBeforeDropAttempts = 2;    // STOP writes tried before a retarget drop
-// The machine switched off ~7 s after the remote's power-off in the captures.
-constexpr uint32_t kPowerOffWriteTtlMs = 3000;  // drop a power-off that can't be written in time
-constexpr uint32_t kPowerOffHoldMs = 15000;     // refuse START/adjust this long after one
+// How long a GATT operation may hold loop() before dropStuckLink() ends the link.
+// A healthy write takes well under 0.2 s.
+constexpr uint32_t kWriteMaxMs = 2000;
+constexpr uint32_t kSetupMaxMs = 10000;  // discovery and subscribing: many round trips
 
 SemaphoreHandle_t asMutex(void* h) { return static_cast<SemaphoreHandle_t>(h); }
 
@@ -38,7 +32,8 @@ SemaphoreHandle_t asMutex(void* h) { return static_cast<SemaphoreHandle_t>(h); }
 class MutexLock {
  public:
   explicit MutexLock(void* m)
-      : m_(asMutex(m)), locked_(xSemaphoreTake(m_, portMAX_DELAY) == pdTRUE) {}
+      : m_(asMutex(m)),
+        locked_(m_ != nullptr && xSemaphoreTake(m_, portMAX_DELAY) == pdTRUE) {}
   ~MutexLock() {
     if (locked_) xSemaphoreGive(m_);
   }
@@ -50,6 +45,21 @@ class MutexLock {
   SemaphoreHandle_t m_;
   bool locked_;
 };
+
+// Marks a GATT operation as in progress, with the time by which it must be done.
+class GattDeadline {
+ public:
+  GattDeadline(std::atomic<uint32_t>& deadline, uint32_t maxMs) : deadline_(deadline) {
+    deadline_.store((millis() + maxMs) | 1);  // never 0 (= none)
+  }
+  ~GattDeadline() { deadline_.store(0); }
+  GattDeadline(const GattDeadline&) = delete;
+  GattDeadline& operator=(const GattDeadline&) = delete;
+
+ private:
+  std::atomic<uint32_t>& deadline_;
+};
+
 NimBLEClient* asClient(void* h) { return static_cast<NimBLEClient*>(h); }
 NimBLERemoteCharacteristic* asChar(void* h) {
   return static_cast<NimBLERemoteCharacteristic*>(h);
@@ -79,7 +89,7 @@ const char* linkStateName(LinkState state) {
 
 class ScanShim : public NimBLEScanCallbacks {
  public:
-  explicit ScanShim(FoggerBle* owner) : owner_(owner) {}
+  void setOwner(FoggerBle* owner) { owner_ = owner; }
   void onResult(const NimBLEAdvertisedDevice* dev) override {
     // A bad_alloc escaping into NimBLE would abort the chip; an advertisement
     // dropped under memory pressure is harmless (the next one comes shortly).
@@ -92,22 +102,23 @@ class ScanShim : public NimBLEScanCallbacks {
       owner_->handleAdvertisement(dev->getAddress().toString(), name,
                                   looksLikeMachine, dev->getRSSI());
     } catch (const std::bad_alloc&) {
+      log_w("ble: out of memory; advertisement skipped");  // the next one is soon
     }
   }
 
  private:
-  FoggerBle* owner_;
+  FoggerBle* owner_ = nullptr;
 };
 
 class ClientShim : public NimBLEClientCallbacks {
  public:
-  explicit ClientShim(FoggerBle* owner) : owner_(owner) {}
+  void setOwner(FoggerBle* owner) { owner_ = owner; }
   void onDisconnect(NimBLEClient* /*client*/, int /*reason*/) override {
     owner_->onBleDisconnect();  // just flag it; loop() does the teardown
   }
 
  private:
-  FoggerBle* owner_;
+  FoggerBle* owner_ = nullptr;
 };
 
 // --- Lifecycle ---------------------------------------------------------------
@@ -130,9 +141,13 @@ bool FoggerBle::begin(const FoggerBleConfig& cfg) {
   }
   NimBLEScan* scan = NimBLEDevice::getScan();
   // Static shim: created once, lives for the process, never leaked.
-  static ScanShim scanShim(this);
+  static ScanShim scanShim;
+  scanShim.setOwner(this);
   scan->setScanCallbacks(&scanShim, /*wantDuplicates=*/false);
   scan->setActiveScan(true);
+  // Callbacks only. By default the library keeps every device it ever hears, and
+  // phones change their address every few minutes: memory would run out in time.
+  scan->setMaxResults(0);
   // Duty-cycle the scan (~30%) so Wi-Fi gets radio time on the single-radio C3.
   // A full-duty continuous scan starves the softAP and blocks clients from
   // associating ("failed to join"). window < interval leaves gaps for Wi-Fi.
@@ -148,7 +163,13 @@ bool FoggerBle::begin(const FoggerBleConfig& cfg) {
 
 void FoggerBle::loop() {
   if (!started_) return;
-  applyPendingTarget();  // apply any setTarget() from another task, on this task
+  // Apply any setTarget() from another task, on this task. Out of memory it waits for
+  // the next pass, but the run limit and a STOP below must not wait with it.
+  try {
+    applyPendingTarget();
+  } catch (const std::bad_alloc&) {
+    log_w("fogger_ble: out of memory; changing the machine later");
+  }
   // Run the teardown for an async drop here (single writer for loop-owned state).
   // Confirm the client really is down, so a stale callback (e.g. from a
   // deliberate disconnect) can't tear down a freshly re-established link.
@@ -204,31 +225,6 @@ void FoggerBle::loop() {
       statusCb_(snap);
     }
   }
-}
-
-// Stop fog that has run for as long as Settings allows.
-void FoggerBle::enforceRunLimit() {
-  const FoggerSnapshot snap = snapshot();
-  const uint32_t now = millis();
-  const uint32_t limitMs = runLimitMs_.load();
-  if (runLimit_.observe(readOutput(snap.connected, snap.status.valid,
-                                   snap.status.outputActive != 0, snap.lastStatusMs, now))) {
-    // The machine ended or refused the run. Send a STOP too, as a program does, so
-    // it can't come back on untimed; but never over a newer START.
-    uint8_t none = kRunNone;
-    runIntent_.compare_exchange_strong(none, kRunStop);
-  }
-  const bool expired = runLimit_.expired(now, limitMs);
-  if (expired) {
-    // Latched again on every pass until a STOP is delivered (onStopDelivered), so
-    // a START that replaced an unsent one is itself followed by a STOP.
-    requestFogStop();
-    if (!runExpired_) {
-      log_w("fogger_ble: fog ran for %u min, the limit; stopping", (unsigned)(limitMs / 60000));
-    }
-  }
-  runExpired_ = expired;
-  runRemainingMs_.store(runLimit_.remainingMs(now, limitMs));
 }
 
 // While connected, refresh the signal from the live link. The advertisement
@@ -341,79 +337,64 @@ std::string FoggerBle::targetMac() const {
   return lock.locked() ? targetMac_ : std::string();
 }
 
-bool FoggerBle::setTarget(const std::string& mac) {
+TargetResult FoggerBle::setTarget(const std::string& mac, bool abandonStop) {
+  // The machine we are bound to may be fogging with nothing but this STOP to end
+  // it, so don't leave it unless told to. Re-selecting it is always fine.
+  if (!abandonStop && !connected() && stopPending() && toLower(mac) != toLower(targetMac())) {
+    return TargetResult::kStopPending;
+  }
   // Marshal the change onto loop(); don't touch NimBLE/link state off-task.
   MutexLock lock(targetMux_);
-  if (!lock.locked()) return false;
+  if (!lock.locked()) return TargetResult::kUnavailable;
   pendingTarget_ = mac;
+  abandonStop_ = abandonStop;
   hasPendingTarget_ = true;
-  return true;
+  return TargetResult::kAccepted;
 }
 
 void FoggerBle::applyPendingTarget() {
   std::string mac, previous;
-  bool has = false;
+  bool abandonStop = false;
   {
     MutexLock lock(targetMux_);
-    if (lock.locked() && hasPendingTarget_) {
-      // Copies first, flag last: if a copy throws, the request stays pending.
-      mac = pendingTarget_;
-      previous = targetMac_;
-      targetMac_ = mac;  // the live target becomes the requested one
-      hasPendingTarget_ = false;
-      has = true;
-    }
+    if (!lock.locked() || !hasPendingTarget_) return;
+    mac = pendingTarget_;
+    previous = targetMac_;
+    abandonStop = abandonStop_;
   }
-  if (!has) return;
-  // Re-selecting the machine we are already live on is a no-op: no needless
-  // STOP + reconnect cycle.
-  if (link_.load() == LinkState::kConnected && toLower(mac) == toLower(previous)) return;
-  applyTarget(mac);
-}
-
-void FoggerBle::stopBeforeDrop() {
-  // The protocol gives no guarantee that the machine stops on link loss
-  // (docs/PROTOCOL.md), so never abandon a live link mid-fog: write
-  // an explicit STOP first. Harmless if the machine is already idle.
-  uint8_t buf[kMaxCmdBytes];
-  const size_t len = buildFogStop(buf);
-  for (int attempt = 0; attempt < kStopBeforeDropAttempts; ++attempt) {
-    if (writeFrame(buf, len)) {
-      onStopDelivered();
-      return;
-    }
+  const bool same = toLower(mac) == toLower(previous);
+  // Not ready: the request stays pending and is tried again on the next pass.
+  if (!same && !readyToSwitch(abandonStop)) return;
+  {
+    MutexLock lock(targetMux_);
+    if (!lock.locked() || pendingTarget_ != mac) return;  // replaced meanwhile: next pass
+    targetMac_ = mac;  // if this throws, the request stays pending
+    hasPendingTarget_ = false;
   }
-  // Keep a STOP latched so it is delivered on the next connect, not dropped.
-  runIntent_.store(kRunStop);
-  log_w("fogger_ble: STOP before dropping the link failed; latched, disconnecting");
+  if (!same) {
+    applyTarget(mac);
+  } else if (link_.load() == LinkState::kIdle) {
+    nextScanAtMs_ = millis();  // selected again while out of reach: look for it now
+  }
 }
 
-// The machine has its STOP: forget the latched one (CAS, so a START that arrived
-// during the write isn't lost), the one owed since a link drop, and the run clock.
-void FoggerBle::onStopDelivered() {
-  uint8_t expected = kRunStop;
-  runIntent_.compare_exchange_strong(expected, kRunNone);
-  fogStopOwed_.store(false);
-  runLimit_.end();
-}
-
-void FoggerBle::inhibitStarts() {
-  startsInhibited_.store(true);
-  // A START latched just before this must not be written either: turn it into a
-  // STOP (serviceCommands() also re-checks, closing the store-vs-check race).
-  uint8_t expected = kRunStart;
-  runIntent_.compare_exchange_strong(expected, kRunStop);
+// The machine we are about to leave must have its STOP first. With the link up,
+// write it now; a write that keeps failing ends in a link drop, and then the STOP
+// is owed to that machine until it is back (or the caller gives it up).
+bool FoggerBle::readyToSwitch(bool abandonStop) {
+  if (link_.load() == LinkState::kConnected) return stopBeforeDrop() || abandonStop;
+  return abandonStop || !stopPending();
 }
 
 void FoggerBle::applyTarget(const std::string& mac) {
+  // The old machine has its STOP, or the caller gave it up: nothing of it may
+  // reach the new one, which gets its own STOP on connect.
   foundTarget_.store(false);
-  // Drop any pending ignite/adjust/power-off for the previous machine, but keep
-  // a STOP.
-  uint8_t start = kRunStart;
-  runIntent_.compare_exchange_strong(start, kRunNone);
-  densReq_.store(false);
-  fanReq_.store(false);
-  clearPowerOff();
+  runIntent_.store(RunIntent::kNone);
+  fogStopOwed_.store(false);
+  fogCommanded_.store(false);
+  runLimit_.end();
+  dropAdjustIntents();
   // Forget a stale matched address so a late advertisement can't reconnect the
   // old machine (reassembler is reset by handleDisconnect / connectToFound).
   {
@@ -421,7 +402,8 @@ void FoggerBle::applyTarget(const std::string& mac) {
     if (lock.locked()) foundAddr_.clear();
   }
   if (link_.load() == LinkState::kConnected && client_ != nullptr) {
-    stopBeforeDrop();                 // never leave the old machine spraying
+    // Frames of the last ~0.5 s of fog may still arrive before the link is down.
+    stoppedForDrop_ = true;
     asClient(client_)->disconnect();  // ClientShim -> flag -> loop -> rescan
   } else {
     NimBLEDevice::getScan()->stop();
@@ -440,7 +422,8 @@ void FoggerBle::connectToFound() {
   if (client_ == nullptr) {
     client_ = NimBLEDevice::createClient();
     // Static shim: created once, lives for the process, never leaked.
-    static ClientShim clientShim(this);
+    static ClientShim clientShim;
+    clientShim.setOwner(this);
     asClient(client_)->setClientCallbacks(&clientShim, /*deleteCB=*/false);
     // Bound the blocking connect() so loop() (and a pending STOP) can't stall on
     // the ~30 s NimBLE default when a machine is powered off mid-connect.
@@ -470,7 +453,12 @@ void FoggerBle::connectToFound() {
     return;
   }
 
-  if (!discoverCharacteristics()) {
+  bool usable = false;
+  {
+    const GattDeadline deadline(gattDeadlineMs_, kSetupMaxMs);
+    usable = discoverCharacteristics();
+  }
+  if (!usable) {
     log_w("fogger_ble: service/characteristics not found; dropping link");
     asClient(client_)->disconnect();
     handleDisconnect();
@@ -481,24 +469,26 @@ void FoggerBle::connectToFound() {
   // client is still up. The CAS keeps the kConnecting->kConnected transition
   // atomic with other paths; a drop during setup is caught here (isConnected)
   // and by the linkDropped_ flag on the next loop.
-  // Backstop: no START/density/fan/power-off can have been legitimately latched
-  // while the link was down (requests are connect-gated), so clear any stray
-  // intent before we go live. A pending STOP is preserved.
-  uint8_t start = kRunStart;
-  runIntent_.compare_exchange_strong(start, kRunNone);
-  densReq_.store(false);
-  fanReq_.store(false);
-  clearPowerOff();
-
   LinkState expected = LinkState::kConnecting;
-  if (!asClient(client_)->isConnected() ||
-      !link_.compare_exchange_strong(expected, LinkState::kConnected)) {
+  const bool up = asClient(client_)->isConnected();
+  if (up) goLive();
+  if (!up || !link_.compare_exchange_strong(expected, LinkState::kConnected)) {
     log_w("fogger_ble: link dropped during setup; rescanning");
     asClient(client_)->disconnect();
     handleDisconnect();
     return;
   }
   log_i("fogger_ble: connected to %s", connectAddr.c_str());
+}
+
+// Every link starts with a STOP, whatever we know: fog may be left over from
+// before a restart of this controller, or from a drop we saw too late, and nobody
+// would be timing it. That also replaces any START latched for an earlier link.
+// Called just before the link is published, so no request can come in between.
+void FoggerBle::goLive() {
+  stoppedForDrop_ = false;
+  dropAdjustIntents();
+  runIntent_.store(RunIntent::kStop);
 }
 
 bool FoggerBle::discoverCharacteristics() {
@@ -520,6 +510,7 @@ bool FoggerBle::discoverCharacteristics() {
 }
 
 void FoggerBle::handleDisconnect() {
+  link_.store(LinkState::kIdle);  // first: from here on frames are ignored
   portENTER_CRITICAL(&mux_);
   const bool wasFogging = lastStatus_.isFogging();  // read before invalidating
   lastStatus_.valid = false;
@@ -528,25 +519,24 @@ void FoggerBle::handleDisconnect() {
   cmdChar_ = nullptr;
   statusChar_ = nullptr;
   foundTarget_.store(false);
-  link_.store(LinkState::kIdle);
   resetReassembler_.store(true);  // notify task discards any half-frame
   nextScanAtMs_ = millis() + cfg_.reconnectBackoffMs;
   // Stale ignite/adjust/power-off intents must not fire after reconnect; a STOP
   // is kept so it is delivered the moment the link comes back.
-  uint8_t start = kRunStart;
-  runIntent_.compare_exchange_strong(start, kRunNone);
-  densReq_.store(false);
-  fanReq_.store(false);
-  clearPowerOff();
+  swapIntent(RunIntent::kStart, RunIntent::kNone);
+  dropAdjustIntents();
   // The machine may keep spraying with no link (the protocol never guarantees a
-  // stop on link loss) and nothing can stop it meanwhile. If it was fogging,
-  // latch a STOP so it is written the moment the link is back: a run is never
-  // resumed blindly after an unexpected drop (programs already do this).
-  if (wasFogging) {
-    runIntent_.store(kRunStop);
+  // stop on link loss) and nothing can stop it meanwhile. If it was fogging, or a
+  // START was written that no frame has shown yet, latch a STOP so it is written
+  // the moment the link is back: a run is never resumed blindly after an
+  // unexpected drop (programs already do this). Not after our own drop, which
+  // comes right behind a STOP.
+  if (!stoppedForDrop_ && (wasFogging || fogCommanded_.load())) {
+    runIntent_.store(RunIntent::kStop);
     fogStopOwed_.store(true);
     log_w("fogger_ble: link lost while fogging; STOP latched for reconnect");
   }
+  stoppedForDrop_ = false;
   log_w("fogger_ble: disconnected; rescanning in %ums", cfg_.reconnectBackoffMs);
 }
 
@@ -559,9 +549,14 @@ void FoggerBle::handleNotification(const uint8_t* data, size_t len) {
   // Reassemble complete 20-byte frames; update shared state per valid frame.
   reassembler_.feed(data, len, [this](const StatusFrame& frame) {
     portENTER_CRITICAL(&mux_);
-    lastStatus_ = frame;
-    lastStatusMs_ = millis();
-    ++framesParsed_;
+    // A machine we have just left can still send a few: they say nothing about the
+    // next one.
+    const LinkState link = link_.load();
+    if (link == LinkState::kConnecting || link == LinkState::kConnected) {
+      lastStatus_ = frame;
+      lastStatusMs_ = millis();
+      ++framesParsed_;
+    }
     portEXIT_CRITICAL(&mux_);
   });
 }
@@ -585,160 +580,23 @@ FoggerSnapshot FoggerBle::snapshot() const {
   return snap;
 }
 
-// --- Commands ----------------------------------------------------------------
-// Requests only latch an intent; the GATT write happens in serviceCommands()
-// from loop(). START and STOP are mutually exclusive (the later wins). Density
-// and fan keep only the latest value. The return value reports link state; a
-// latched STOP is still delivered once the link is (re)established.
-
-bool FoggerBle::requestFogStart() {
-  // Only latch START while connected, so a request made while the link is down
-  // is NOT delivered on a later connect (no unattended ignition). Never while
-  // shutting down (reboot / OTA / factory reset flush a STOP first), nor while
-  // the machine is switching off.
-  if (!connected() || startsInhibited_.load() || powerOffHeld()) return false;
-  runIntentAtMs_.store(millis());
-  runIntent_.store(kRunStart);
-  return true;
-}
-bool FoggerBle::requestFogStop() {
-  // STOP always latches (retried / delivered on reconnect) — safety.
-  runIntent_.store(kRunStop);
-  return connected();
-}
-bool FoggerBle::requestDensity(uint32_t density) {
-  if (!connected() || startsInhibited_.load() || powerOffHeld()) return false;
-  densVal_.store(density);
-  densReq_.store(true);
-  return true;
-}
-bool FoggerBle::requestFan(uint8_t fan) {
-  if (!connected() || startsInhibited_.load() || powerOffHeld()) return false;
-  fanVal_.store(static_cast<uint32_t>(fan));
-  fanReq_.store(true);
-  return true;
-}
-bool FoggerBle::requestPowerOff() {
-  // Connect-gated like START: latched across a drop, it would switch the
-  // machine off again the next time someone powers it on.
-  if (!connected()) return false;
-  const uint32_t now = millis();
-  powerOffAtMs_.store(now);
-  powerOffHoldUntilMs_.store((now + kPowerOffHoldMs) | 1);  // never 0 (= no hold)
-  runIntent_.store(kRunStop);  // fog still ends if the power-off write never lands
-  powerOffReq_.store(true);
-  // The link may have dropped (and been torn down) since the check above: don't
-  // leave a power-off waiting for the next connection. The STOP may stay.
-  if (!connected()) {
-    clearPowerOff();
-    return false;
-  }
-  return true;
-}
-
-bool FoggerBle::powerOffHeld() const {
-  // Signed, so a deadline stamped by another task a moment after our millis()
-  // still reads as held. serviceCommands() clears it once expired, before the
-  // signed difference could wrap back to positive.
-  const uint32_t until = powerOffHoldUntilMs_.load();
-  return until != 0 && (int32_t)(until - millis()) > 0;
-}
-
-void FoggerBle::clearPowerOff() {
-  powerOffReq_.store(false);
-  powerOffHoldUntilMs_.store(0);
-}
+// --- GATT writes ---------------------------------------------------------------
 
 bool FoggerBle::writeFrame(const uint8_t* buf, size_t len) {
   if (cmdChar_ == nullptr || link_.load() != LinkState::kConnected) return false;
+  const GattDeadline deadline(gattDeadlineMs_, kWriteMaxMs);
   return asChar(cmdChar_)->writeValue(buf, len, kWriteWithResponse);
 }
 
-void FoggerBle::serviceCommands() {
-  if (cmdChar_ == nullptr) return;
-  uint8_t buf[kMaxCmdBytes];
-
-  if (startsInhibited_.load()) {  // shutting down: a racing START becomes a STOP
-    uint8_t start = kRunStart;
-    runIntent_.compare_exchange_strong(start, kRunStop);
-  }
-  // Power-off first: its write carries the STOP. Like START it is dropped if it
-  // can't be written in time. If its write fails, the STOP latched with it is
-  // still tried below this pass.
-  if (powerOffReq_.load()) {
-    if ((int32_t)(millis() - powerOffAtMs_.load()) > (int32_t)kPowerOffWriteTtlMs) {
-      clearPowerOff();
-      log_w("fogger_ble: power-off not written in time; dropped (STOP still latched)");
-    } else if (writeFrame(buf, buildPowerOff(buf))) {
-      powerOffReq_.store(false);  // the hold stays until the link drops
-      onStopDelivered();
-      log_i("fogger_ble: power-off sent; the machine switches off in a few seconds");
-      return;
-    }
-  }
-  // While a power-off is held, this loop is the final arbiter: a START, density
-  // or fan that slipped past the request-side check (racing requestPowerOff on
-  // another task) is never written. The START becomes a STOP rather than being
-  // dropped, since it may have overwritten the STOP latched with the power-off.
-  const bool held = powerOffHeld();
-  if (held) {
-    uint8_t start = kRunStart;
-    runIntent_.compare_exchange_strong(start, kRunStop);
-  } else {
-    // Clear an expired hold (CAS on the expired value, so a newer request isn't
-    // lost); left set, the signed check would read held again ~24.9 days later.
-    uint32_t until = powerOffHoldUntilMs_.load();
-    if (until != 0 && (int32_t)(until - millis()) <= 0) {
-      powerOffHoldUntilMs_.compare_exchange_strong(until, 0);
-    }
-  }
-
-  const uint8_t intent = runIntent_.load();
-
-  // STOP has priority and is retried: if its write fails, nothing else goes this
-  // pass.
-  if (intent == kRunStop) {
-    if (writeFrame(buf, buildFogStop(buf))) {
-      onStopDelivered();
-    } else {
-      return;
-    }
-  }
-
-  // Density/fan: clear the latch BEFORE the write (exchange), and re-latch only
-  // on failure, so a newer value set during the write is not dropped. Dropped
-  // while a power-off is held.
-  if (densReq_.exchange(false) && !held) {
-    if (!writeFrame(buf, buildDensity(buf, densVal_.load()))) {
-      densReq_.store(true);
-      return;
-    }
-  }
-  if (fanReq_.exchange(false) && !held) {
-    if (!writeFrame(buf, buildFan(buf, static_cast<uint8_t>(fanVal_.load())))) {
-      fanReq_.store(true);
-      return;
-    }
-  }
-
-  // START last, so it uses the latest density/fan. Apply only the intent we read
-  // at the top (a STOP that arrived since must win, so don't re-read as START).
-  if (intent == kRunStart && runIntent_.load() == kRunStart) {
-    uint8_t expected = kRunStart;
-    if (powerOffHeld()) {
-      // A power-off arrived during this pass: never ignite; keep its STOP.
-      runIntent_.compare_exchange_strong(expected, kRunStop);
-    } else if ((int32_t)(millis() - runIntentAtMs_.load()) > (int32_t)kStartWriteTtlMs) {
-      // Too stale (writes kept failing): drop it rather than ignite late.
-      runIntent_.compare_exchange_strong(expected, kRunNone);
-    } else {
-      runLimit_.start(millis());
-      if (writeFrame(buf, buildFogStart(buf))) {
-        runLimit_.startDelivered(millis());
-        runIntent_.compare_exchange_strong(expected, kRunNone);
-      }
-    }
-  }
+void FoggerBle::dropStuckLink() {
+  uint32_t deadline = gattDeadlineMs_.load();
+  if (deadline == 0 || (int32_t)(millis() - deadline) < 0) return;
+  // One disconnect per operation, and none for an operation that has just ended.
+  if (!gattDeadlineMs_.compare_exchange_strong(deadline, 0)) return;
+  log_w("fogger_ble: the machine's radio stopped answering; dropping the link");
+  // Ends the blocked call on loop(), which tears the link down and reconnects.
+  // client_ was set before the first deadline was, and never changes.
+  asClient(client_)->disconnect();
 }
 
 }  // namespace fogger

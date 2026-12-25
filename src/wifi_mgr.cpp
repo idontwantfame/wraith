@@ -2,6 +2,7 @@
 #include "wifi_mgr.h"
 
 #include <ESPmDNS.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 
 #include "freertos/FreeRTOS.h"
@@ -14,10 +15,14 @@ constexpr int kScanRunning = -1;   // WiFi.scanComplete() while in progress
 constexpr int kScanFailed = -2;    // WiFi.scanComplete() after a failed/timed-out scan
 constexpr uint8_t kMaxStaAttempts = 3;  // retry STA this many times before portal
 // With a network already saved, the (open) setup network may only appear this
-// long after power-on (see loop()). 64-bit microseconds: never wraps.
+// long after power-on (see loop()), and not after any other kind of restart: a
+// crash or a restart someone provokes must not open the door again. 64-bit
+// microseconds: never wraps.
 constexpr int64_t kSetupWindowUs = 10LL * 60 * 1000 * 1000;
 
-bool setupWindowOver() { return esp_timer_get_time() >= kSetupWindowUs; }
+bool setupWindowOver() {
+  return esp_reset_reason() != ESP_RST_POWERON || esp_timer_get_time() >= kSetupWindowUs;
+}
 
 SemaphoreHandle_t asMutex(void* h) { return static_cast<SemaphoreHandle_t>(h); }
 
@@ -119,7 +124,7 @@ void WifiManager::startPortal() {
   WiFi.mode(WIFI_AP_STA);
   if (!apUp_) {
     // Open on purpose: anyone nearby can join while it is up, so the web server
-    // allows only reads and choosing Wi-Fi over it (WebServer::guardMutation).
+    // allows only what setup_access.h lists: the status, choosing Wi-Fi, STOP.
     WiFi.softAP(apName.c_str());
     dns_.start(kDnsPort, "*", WiFi.softAPIP());  // redirect every lookup to us
     apUp_ = true;
@@ -223,11 +228,11 @@ void WifiManager::loop() {
           staAttempts_ = 0;
           if (!goodSsid_.empty() && !apUp_ && setupWindowOver()) {
             // A saved network that keeps failing (router down, power cut) opens
-            // the open setup network only early after power-on: later, a
+            // the open setup network only early after power-on: otherwise a
             // neighbour could use it to move Wraith onto their own Wi-Fi. Keep
             // retrying the saved network; power-cycle Wraith to reconfigure.
-            log_w("wifi: saved network unreachable; retrying (no setup network "
-                  "after the first %u min)", (unsigned)(kSetupWindowUs / 60000000));
+            log_w("wifi: saved network unreachable; retrying (setup network only in the "
+                  "first %u min after power-on)", (unsigned)(kSetupWindowUs / 60000000));
             startSta();
           } else {
             log_w("wifi: STA connect failed; starting portal");

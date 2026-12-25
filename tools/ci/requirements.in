@@ -1,0 +1,6 @@
+# The Python tools CI uses. After a change here, regenerate requirements.txt:
+#   uv pip compile --universal --python-version 3.13 --generate-hashes \
+#     tools/ci/requirements.in -o tools/ci/requirements.txt
+platformio==6.2.0
+git-cliff==2.14.2
+clang-tidy==23.1.8

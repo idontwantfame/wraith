@@ -5,11 +5,19 @@
 // callback fans telemetry out to the web WebSocket and to MQTT. A tiny serial
 // fallback keeps a STOP within reach during bench work.
 //
-// Safety (see docs/ARCHITECTURE.md): never auto-starts fog on boot;
+// Safety (see docs/ARCHITECTURE.md): never auto-starts fog on boot, and sends the
+// machine a STOP on every new link;
 // remote fog START over MQTT is gated by mqtt.allowRemoteIgnition; the web UI
 // requires an explicit confirm; STOP is always one action.
 #include <Arduino.h>
+#include <esp_ota_ops.h>
+#include <esp_system.h>
+#include <esp_timer.h>
 
+#include <atomic>
+#include <new>
+
+#include "boot_trial.h"
 #include "config.h"
 #include "fogger_ble.h"
 #include "fw_version.h"
@@ -19,6 +27,16 @@
 #include "timekeeper.h"
 #include "web_server.h"
 #include "wifi_mgr.h"
+
+// Keep the Arduino core from confirming an updated firmware before it has run;
+// confirmFirmware() does it instead (boot_trial.h).
+extern "C" bool verifyRollbackLater() { return true; }
+
+// Memory set aside for throwing exceptions. This SDK reserves none, and then a
+// std::bad_alloc that can't be allocated either ends the program before any catch
+// sees it, which is exactly when the handlers below are needed. The linker puts
+// this in place of the SDK's own function (platformio.ini, --defsym).
+extern "C" size_t wraithExceptionReserve() { return 1024; }
 
 namespace {
 
@@ -44,61 +62,6 @@ std::string makeDeviceId() {
   return std::string(buf);
 }
 
-// Blocking IP-geolocation TZ guess (HTTP GET up to ~8 s). Runs in its own task
-// so it never stalls loop() — where BLE STOP writes and the sequencer cap live.
-volatile bool g_tzGuessRunning = false;
-uint32_t g_lastTzGuessMs = 0;
-constexpr uint32_t kTzGuessCooldownMs = 60000;  // rate-limit; unauth-triggerable
-
-// `timeGen` is the config's time generation when the guess was requested: if
-// the user saves a timezone during the (slow) lookup, the guess is discarded.
-void performTzGuess(uint32_t timeGen) {
-  const std::string tz = g_time.guessTimezoneViaIp();
-  if (tz.empty()) return;
-  if (!g_config.applyGuessedTimezone(tz, timeGen)) {
-    Serial.println(F("time: IP guess discarded (timezone changed meanwhile)"));
-    return;
-  }
-  // Apply what Config now holds (not `tz`), so a user save racing this task
-  // can't leave the live TZ out of step with the stored one.
-  g_time.applyTimezone(g_config.get().timezone);
-  Serial.printf("time: guessed timezone %s from IP\n", tz.c_str());
-}
-
-void tzGuessTask(void* arg) {
-  performTzGuess(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)));
-  g_tzGuessRunning = false;
-  vTaskDelete(nullptr);
-}
-
-// Kick the guess off-loop, at most one at a time and no more than once per
-// cooldown, so a client spamming /api/time/guess can't block the main loop.
-void startTzGuess() {
-  if (g_tzGuessRunning) return;
-  const uint32_t now = millis();
-  if (g_lastTzGuessMs != 0 && (now - g_lastTzGuessMs) < kTzGuessCooldownMs) return;
-  g_lastTzGuessMs = now;
-  g_tzGuessRunning = true;
-  void* timeGen = reinterpret_cast<void*>(static_cast<uintptr_t>(g_config.timeGeneration()));
-  if (xTaskCreate(tzGuessTask, "tzguess", 8192, timeGen, 1, nullptr) != pdPASS) {
-    g_tzGuessRunning = false;  // couldn't spawn; allow a later retry
-  }
-}
-
-// Auto-guess the timezone once, on first STA connection, if none was chosen.
-// (A flag, not "timezone == GMT0": a user who deliberately picks UTC keeps it.)
-void maybeAutoGuessTimezone() {
-  static bool done = false;
-  if (done) return;
-  if (g_wifi.mode() != fogger::WifiMode::kStaConnected) return;  // cheap check
-  if (g_config.get().timezoneChosen) {
-    done = true;
-    return;
-  }
-  done = true;  // one attempt; the UI button can retry
-  startTzGuess();
-}
-
 // The firmware is built with C++ exceptions: an uncaught std::bad_alloc aborts
 // the chip, and a controller reset mid-fog leaves the machine spraying for about
 // a minute. Run a loop step so that running out of memory skips it instead.
@@ -116,6 +79,70 @@ void guarded(const char* what, Step&& step) {
             (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
     }
   }
+}
+
+// --- Watchdog -------------------------------------------------------------------
+// loop() writes every STOP, so nothing may hold it for long. A timer on another
+// task checks twice a second.
+std::atomic<uint32_t> g_lastPassMs{0};
+constexpr uint64_t kWatchdogPeriodUs = 500000;
+
+void watchLoop(void* /*arg*/) {
+  g_fogger.dropStuckLink();  // a BLE write that gets no answer
+  if (fogger::loopIsStuck(millis(), g_lastPassMs.load())) {
+    // Restart: the STOP on the next link is then the only way to end fog. Not
+    // ESP.restart(), whose shutdown steps could wait for whatever holds loop().
+    esp_system_abort("loop() is stuck");
+  }
+}
+
+void startWatchdog() {
+  g_lastPassMs.store(millis());
+  esp_timer_create_args_t args = {};
+  args.callback = &watchLoop;
+  args.name = "watchdog";
+  esp_timer_handle_t timer = nullptr;
+  if (esp_timer_create(&args, &timer) != ESP_OK ||
+      esp_timer_start_periodic(timer, kWatchdogPeriodUs) != ESP_OK) {
+    Serial.println(F("WARN: could not start the watchdog"));
+  }
+}
+
+// --- Updated firmware on trial (boot_trial.h) --------------------------------------
+fogger::BootTrial g_trial;
+
+bool runningImageIsUnconfirmed() {
+  esp_ota_img_states_t state;
+  return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+         state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+void confirmFirmware(bool restarting) {
+  const fogger::WifiMode mode = g_wifi.mode();
+  const bool networkUp =
+      mode == fogger::WifiMode::kStaConnected || mode == fogger::WifiMode::kApPortal;
+  if (!g_trial.due(millis(), networkUp, restarting)) return;
+  if (runningImageIsUnconfirmed() && esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+    log_e("update: could not confirm the running firmware; trying again");
+    return;
+  }
+  g_trial.confirmed();
+  g_ota.setOnTrial(false);
+  // Only now does this build become the OTA anti-downgrade floor (never lowers).
+  if (!g_config.bumpMinBuild(fogger::fwBuild())) {
+    Serial.println(F("WARN: could not persist OTA floor; using running build"));
+  }
+  Serial.println(F("firmware confirmed"));
+}
+
+// Home Assistant shows whatever was published last, so keep it current even when
+// no status frames arrive.
+void publishMqttState() {
+  constexpr uint32_t kPeriodMs = 1000;
+  static uint32_t lastMs = 0;
+  if (millis() - lastMs < kPeriodMs) return;
+  lastMs = millis();
+  g_mqtt.publishState(g_fogger.snapshot());
 }
 
 // Serial and MQTT power-off (the web route does the same through its deps).
@@ -137,8 +164,10 @@ void pollSerial() {
         // pulse would re-ignite fog after this STOP. stop() latches STOP under
         // the sequencer lock, so a racing program start can't outlive it.
         g_seq.stop();
-        Serial.println(g_fogger.requestFogStop() ? F("-> STOP queued")
-                                                 : F("-> rejected (not connected)"));
+        Serial.println(g_fogger.requestFogStop()
+                           ? F("-> STOP queued")
+                           : F("-> no link: STOP is sent when the machine reconnects; "
+                               "use its own button now"));
       } else if (g_line == "status") {
         const auto s = g_fogger.snapshot();
         // Heap too: in setup mode the HTTP status isn't reachable from the LAN.
@@ -177,15 +206,12 @@ void setup() {
   if (!g_config.begin()) {
     Serial.println(F("WARN: config/NVS unavailable; using defaults"));
   }
-  // This running build is the new OTA anti-downgrade floor (never lowers).
-  // fwBuild() reads the embedded marker, which keeps it in the image. Use the
-  // running build as a hard floor even if the NVS bump failed, so a flash error
-  // can't leave the floor at 0 and accept an older signed image (fail closed).
-  if (!g_config.bumpMinBuild(fogger::fwBuild())) {
-    Serial.println(F("WARN: could not persist OTA floor; using running build"));
-  }
+  // OTA refuses anything older than the running build, or than the stored floor.
+  // That floor is raised only once this firmware is confirmed (confirmFirmware()).
+  // fwBuild() reads the embedded marker, which keeps it in the image.
   const uint32_t stored = g_config.get().minBuild;
   g_ota.setMinBuild(stored > fogger::fwBuild() ? stored : fogger::fwBuild());
+  g_ota.setOnTrial(runningImageIsUnconfirmed());
 
   // BLE central. Empty target => discover-only until one is chosen in the UI.
   fogger::FoggerBleConfig bcfg;
@@ -199,7 +225,7 @@ void setup() {
 
   // Wi-Fi: saved STA creds, else the captive portal on an open setup network.
   // Open on purpose (onboarding needs nothing but a phone): over it the web
-  // server allows only what setup_access.h lists (WebServer::guardMutation).
+  // server allows only what setup_access.h lists (WebServer::guardRequest).
   fogger::WifiConfig wcfg;
   wcfg.ssid = cfg.wifiSsid;
   wcfg.pass = cfg.wifiPass;
@@ -209,7 +235,9 @@ void setup() {
   // Persist STA creds only after they are proven to work (deferred to got-IP).
   g_wifi.onStaConnected(
       [](const std::string& ssid, const std::string& pass) {
-        g_config.setWifi(ssid, pass);
+        if (!g_config.setWifi(ssid, pass)) {
+          Serial.println(F("WARN: could not store the Wi-Fi network; it is lost on restart"));
+        }
       });
   g_wifi.begin(wcfg);
   Serial.printf("setup AP: SSID '%s' (open, Wi-Fi setup only)\n", wcfg.apName.c_str());
@@ -254,7 +282,14 @@ void setup() {
   // These run on the MQTT task; the sequencer and BLE request API are
   // thread-safe.
   g_mqtt.onCommands(
-      [] { g_seq.cancel(); return g_fogger.requestFogStart(); },
+      [] {
+        if (g_ota.isActive()) {
+          log_w("mqtt: fog START ignored: an update is in progress");
+          return false;
+        }
+        g_seq.cancel();
+        return g_fogger.requestFogStart();
+      },
       // stop() (not cancel()): ends any program and latches STOP atomically
       // under the sequencer lock, so a web program start racing this MQTT OFF
       // (async task preempting the MQTT task) can't leave a program running.
@@ -264,17 +299,37 @@ void setup() {
       [] { return powerOffMachine(); });
   g_mqtt.begin(mcfg);
 
-  // Fan telemetry out to every consumer from the loop thread.
-  g_fogger.onStatus([](const fogger::FoggerSnapshot& snap) {
-    g_web.pushStatus(snap);
-    g_mqtt.publishState(snap);
-  });
+  // New telemetry goes to open pages at once (from the loop thread).
+  g_fogger.onStatus([](const fogger::FoggerSnapshot& snap) { g_web.pushStatus(snap); });
 
-  Serial.printf("ready: id=%s build=%u (floor=%u)\n", makeDeviceId().c_str(),
-                (unsigned)fogger::fwBuild(), (unsigned)g_config.get().minBuild);
+  Serial.printf("ready: id=%s build=%u (floor=%u%s)\n", makeDeviceId().c_str(),
+                (unsigned)fogger::fwBuild(), (unsigned)g_config.get().minBuild,
+                g_ota.onTrial() ? ", update on trial" : "");
+  startWatchdog();
+}
+
+// Latch a STOP and pump the BLE loop briefly so the machine isn't left spraying
+// when the link drops on restart (reboot / factory reset / OTA). With no link now,
+// the STOP on the next connect does it.
+void stopFogAndRestart() {
+  constexpr int kFlushPasses = 20;  // ~400 ms to flush the STOP write
+  constexpr uint32_t kFlushPassMs = 20;
+  Serial.println(F("stopping fog, then rebooting…"));
+  // The MQTT task and the web task keep running during the flush below, so
+  // block any START they might latch before queueing the final STOP.
+  g_fogger.inhibitStarts();
+  g_seq.cancel();
+  g_fogger.requestFogStop();
+  for (int i = 0; i < kFlushPasses; ++i) {
+    guarded("restart", [] { g_fogger.loop(); });
+    delay(kFlushPassMs);
+  }
+  guarded("update", [] { confirmFirmware(/*restarting=*/true); });
+  ESP.restart();
 }
 
 void loop() {
+  g_lastPassMs.store(millis());  // see watchLoop()
   // MQTT runs only while Wi-Fi is on a network (its own task starts / stops it).
   g_mqtt.setNetworkUp(g_wifi.mode() == fogger::WifiMode::kStaConnected);
   // Each step is guarded on its own, so one that runs out of memory can't skip
@@ -284,25 +339,9 @@ void loop() {
   guarded("web", [] { g_web.loop(); });
   guarded("program", [] { g_seq.loop(); });  // (MQTT runs on its own task)
   guarded("serial", [] { pollSerial(); });
-  guarded("time", [] {
-    maybeAutoGuessTimezone();
-    if (g_web.consumeTzGuessRequest()) startTzGuess();
-  });
+  guarded("mqtt", [] { publishMqttState(); });
+  guarded("update", [] { confirmFirmware(/*restarting=*/false); });
 
-  if (g_web.rebootPending()) {
-    // Latch a STOP and pump the BLE loop briefly so the machine isn't left
-    // spraying when the link drops on restart (reboot / factory reset / OTA).
-    Serial.println(F("stopping fog, then rebooting…"));
-    // The MQTT task and the web task keep running during the flush below, so
-    // block any START they might latch before queueing the final STOP.
-    g_fogger.inhibitStarts();
-    g_seq.cancel();
-    g_fogger.requestFogStop();
-    for (int i = 0; i < 20; ++i) {  // ~400 ms to flush the STOP write
-      g_fogger.loop();
-      delay(20);
-    }
-    ESP.restart();
-  }
+  if (g_web.rebootPending()) stopFogAndRestart();
   delay(5);
 }

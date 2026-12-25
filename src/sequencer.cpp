@@ -11,7 +11,10 @@ constexpr uint32_t kMaxOnMs = 60000;        // 60 s max per pulse (safety)
 constexpr uint32_t kMinOffMs = 200;
 constexpr uint32_t kMaxOffMs = 3600000;     // 1 h max gap
 constexpr uint16_t kMaxRepeats = 1000;
-constexpr uint32_t kMaxProgramMs = 2 * 3600 * 1000UL;  // 2 h hard runtime cap
+constexpr uint32_t kMaxProgramMs = 2UL * 3600 * 1000;  // 2 h hard runtime cap
+// Off time before pulse 1 when fog already runs: the STOP must be delivered and
+// the machine must have switched before the first START.
+constexpr uint32_t kLeadInMs = 1500;
 
 uint32_t clampU32(uint32_t v, uint32_t lo, uint32_t hi) {
   return v < lo ? lo : (v > hi ? hi : v);
@@ -72,13 +75,25 @@ bool Sequencer::start(const FogProgram& program) {
   if (prog_.fan != 0 && fan_) fan_(prog_.fan);
 
   running_ = true;
-  cycle_ = 1;
   startMs_ = millis();
   lastStop_ = "";
-  enterOnLocked();
+  silentPulses_ = 0;
+  if (output_ && output_().reading == OutputReading::kOn) {
+    enterLeadInLocked();
+  } else {
+    cycle_ = 1;
+    enterOnLocked();
+  }
   log_i("seq: start on=%ums off=%ums repeats=%u", prog_.onMs, prog_.offMs,
         prog_.repeats);
   return true;
+}
+
+// Fog already runs: end it first. An off phase before pulse 1.
+void Sequencer::enterLeadInLocked() {
+  cycle_ = 0;
+  enterOffLocked();
+  phaseEndMs_ = millis() + kLeadInMs;
 }
 
 void Sequencer::enterOnLocked() {
@@ -142,6 +157,23 @@ bool Sequencer::outputEndedLocked() {
   return false;
 }
 
+bool Sequencer::silentPulseLocked() {
+  if (prog_.onMs < kJudgedPulseMs) return false;  // too short to tell
+  switch (watch_.outcome()) {
+    case PulseOutcome::kUnknown:
+      return false;
+    case PulseOutcome::kRan:
+      silentPulses_ = 0;
+      return false;
+    case PulseOutcome::kSilent:
+      break;
+  }
+  if (++silentPulses_ < kSilentPulsesToEnd) return false;
+  log_w("seq: no output in %u pulses in a row; ending the program", silentPulses_);
+  stopLocked("machine did not start");
+  return true;
+}
+
 void Sequencer::loop() {
   Lock lock(mutex_);
   if (!running_) return;
@@ -168,6 +200,7 @@ void Sequencer::loop() {
   if ((int32_t)(now - phaseEndMs_) < 0) return;  // current phase still running
 
   if (phase_ == SeqPhase::kOn) {
+    if (silentPulseLocked()) return;
     // Finished a pulse. If that was the last one, stop (no trailing off).
     if (prog_.repeats != 0 && cycle_ >= prog_.repeats) {
       stopLocked("completed");

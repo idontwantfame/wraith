@@ -33,7 +33,7 @@ write can carry several commands back to back.
 | Fog stop | `55 aa 02` | Stops all output. Physically verified. |
 | Density | `55 aa 04 <u32 big-endian>` | 8000..40000. The remote's six levels: 8000, 15000, 25000, 30000, 35000, 40000. |
 | Fan | `55 aa 05 <fan> 64` | `fan` 35..100. The remote's six levels: 35, 48, 61, 74, 87, 100. The second byte is always 100 (`0x64`). |
-| Power off | `55 aa 02 55 aa 03 01` | Stop, then `03 01`, in one write: what the remote sends when it is switched off. Captured twice (once with `55 aa 08 2c 00` appended); both times the user found the machine off. Not yet tested from Wraith. See below. |
+| Power off | `55 aa 02 55 aa 03 01` | Stop, then `03 01`, in one write: what the remote sends when it is switched off. Captured twice (once with `55 aa 08 2c 00` appended); both times the user found the machine off. Verified from Wraith on 2026-10-22. See below. |
 
 What the original remote sends for its buttons: a held Spray sends start, then
 stop on release; a double-click sends start, and the next press sends stop.
@@ -136,8 +136,9 @@ still holds.
   switched off) by itself, in two attended trials. Nothing can send a stop
   then, so treat a controller reset or power loss as about a minute of fog.
 - A normal disconnect sends `55 aa 02` first and stops promptly.
-- After its batteries are removed and reinserted, the machine comes back idle;
-  the controller sends a stop on reconnect and does not restart a program.
+- After its batteries are removed and reinserted, the machine comes back idle.
+- Wraith sends a stop on every connect and never restarts a program, so fog left
+  over from before the drop, or from before Wraith restarted, ends then.
 - A switched-off machine is not woken by the remote's power-on, and waking it
   over BLE from Wraith has not been shown either. Power it on with its own
   button.

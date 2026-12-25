@@ -7,7 +7,9 @@
 // after a hard maximum runtime so a mistaken "infinite" program cannot run
 // away. stop() always sends a fog STOP. If the machine stops output on its own
 // during a pulse (its button, its protection) or refuses a pulse, the program
-// ends instead of restarting fog (program_watch.h).
+// ends instead of restarting fog (program_watch.h). A program started while fog
+// already runs first ends that run with a STOP, so its first pulse is a run of
+// its own and doesn't inherit the time the other one has used up (run_limit.h).
 #pragma once
 
 #include <Arduino.h>
@@ -32,7 +34,7 @@ const char* seqPhaseName(SeqPhase phase);
 struct SeqStatus {
   bool running = false;
   SeqPhase phase = SeqPhase::kIdle;
-  uint16_t cycle = 0;             // 1-based current pulse
+  uint16_t cycle = 0;             // 1-based current pulse; 0 while an earlier run ends
   uint16_t repeats = 0;           // 0 = infinite
   uint32_t phaseRemainingMs = 0;
   uint32_t elapsedMs = 0;
@@ -76,8 +78,12 @@ class Sequencer {
   void enterOnLocked();
   void enterOffLocked();
   void stopLocked(const char* reason);
+  void enterLeadInLocked();
   // True if the machine's own output ended the program during an on pulse.
   bool outputEndedLocked();
+  // Call when a pulse has run its time. True if the program ended because the
+  // machine has stayed silent for too many pulses.
+  bool silentPulseLocked();
 
   FogProgram prog_;
   bool running_ = false;
@@ -86,6 +92,7 @@ class Sequencer {
   uint32_t phaseEndMs_ = 0;
   uint32_t startMs_ = 0;
   PulseWatch watch_;
+  uint8_t silentPulses_ = 0;  // judged pulses in a row without output
   const char* lastStop_ = "";
 
   // Guards all mutable state: web handlers call start/stop/cancel on the async

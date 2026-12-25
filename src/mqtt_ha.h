@@ -62,15 +62,18 @@ class MqttHa {
   // if the client could not be started.
   bool begin(const MqttHaConfig& cfg);
 
-  // Record the latest telemetry from any task; the publisher task sends it.
+  // Record the current state from any task; the publisher task sends it. Call it
+  // about once a second, also without a machine link: a state that stops being
+  // updated would keep showing the last telemetry as if it were live.
   void publishState(const FoggerSnapshot& snap);
 
   // Whether Wi-Fi is connected to a network (set from loop()). The client only
   // runs while it is: no broker attempts in setup mode. Thread-safe.
   void setNetworkUp(bool up) { networkUp_.store(up); }
 
-  // Connection state for the UI. Thread-safe.
-  bool connected() const { return connected_.load(); }
+  // Connection state for the UI: connected, and STOP over MQTT would arrive.
+  // Thread-safe.
+  bool connected() const { return connected_.load() && subscribed_.load(); }
   std::string lastError() const;  // "" when connected / no error yet
 
  private:
@@ -79,6 +82,9 @@ class MqttHa {
   static void publisherEntry(void* self);
   void runPublisher();
   void onConnected();
+  void onSubscribed(void* event);  // esp_mqtt_event_handle_t
+  void requestSubscription();      // ask for all command topics in one message
+  void servicePublisher();         // one pass of the publisher task while connected
   void onData(void* event);   // esp_mqtt_event_handle_t
   void onError(void* event);  // esp_mqtt_event_handle_t
   void setError(const std::string& msg);
@@ -89,7 +95,6 @@ class MqttHa {
                               const std::string& configJson);
   void onMessage(std::string_view topic, std::string_view payload, bool retained);
   std::string deviceTopic(const char* leaf) const;  // base/id/<leaf>
-  std::string stateJson(const FoggerSnapshot& snap) const;
 
   MqttHaConfig cfg_;              // const after begin(); esp-mqtt keeps a pointer
                                   // to cfg_.broker.caPem, so it must stay alive
@@ -100,6 +105,11 @@ class MqttHa {
   void* client_ = nullptr;        // esp_mqtt_client_handle_t
   bool started_ = false;          // set once in begin()
   std::atomic<bool> connected_{false};
+  // The broker has accepted our command topics. Until then no STOP can arrive, so
+  // we don't claim to be "online", and the publisher task keeps asking.
+  std::atomic<bool> subscribed_{false};
+  std::atomic<bool> onlinePending_{false};      // "online" still has to be published
+  std::atomic<uint32_t> subscribeAskedMs_{0};   // last request (retry interval)
   std::atomic<bool> statePending_{false};
   std::atomic<bool> networkUp_{false};  // see setNetworkUp()
   uint32_t nextPublishMs_ = 0;    // publisher task only

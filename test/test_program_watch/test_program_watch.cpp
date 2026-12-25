@@ -26,6 +26,7 @@ using fogger::kPulseSettleMs;
 using fogger::kPulseStartGraceMs;
 using fogger::OutputReading;
 using fogger::OutputSample;
+using fogger::PulseOutcome;
 using fogger::PulseVerdict;
 using fogger::PulseWatch;
 using fogger::readOutput;
@@ -67,14 +68,42 @@ void testStoppedOutside() {
   PulseWatch w;
   w.begin(1000);
   CHECK(w.observe(on(2500)) == PulseVerdict::kContinue);
-  CHECK(w.observe(off(4000)) == PulseVerdict::kStoppedOutside);  // machine button
+  CHECK(w.observe(off(4000)) == PulseVerdict::kContinue);  // one frame decides nothing
+  CHECK(w.observe(off(4000)) == PulseVerdict::kContinue);  // the same frame, seen again
+  CHECK(w.observe(off(4200)) == PulseVerdict::kStoppedOutside);  // machine button
+}
+
+void testOneOddFrameIsIgnored() {
+  PulseWatch w;
+  w.begin(0);
+  CHECK(w.observe(on(2000)) == PulseVerdict::kContinue);
+  CHECK(w.observe(off(2200)) == PulseVerdict::kContinue);
+  CHECK(w.observe(on(2400)) == PulseVerdict::kContinue);
+  CHECK(w.observe(off(2600)) == PulseVerdict::kContinue);  // counts from one again
+  CHECK(w.observe(off(2800)) == PulseVerdict::kStoppedOutside);
+}
+
+void testOutcome() {
+  PulseWatch w;
+  w.begin(0);
+  CHECK(w.outcome() == PulseOutcome::kUnknown);
+  w.observe(off(kPulseSettleMs - 1));  // still switching: tells nothing
+  w.observe(kUnknown);
+  CHECK(w.outcome() == PulseOutcome::kUnknown);
+  w.observe(off(kPulseSettleMs + 100));
+  CHECK(w.outcome() == PulseOutcome::kSilent);
+  w.observe(on(kPulseSettleMs + 300));
+  CHECK(w.outcome() == PulseOutcome::kRan);
+  w.begin(5000);
+  CHECK(w.outcome() == PulseOutcome::kUnknown);
 }
 
 void testStopRightAfterSettle() {
   PulseWatch w;
   w.begin(0);
   CHECK(w.observe(on(kPulseSettleMs)) == PulseVerdict::kContinue);  // first judged frame
-  CHECK(w.observe(off(kPulseSettleMs)) == PulseVerdict::kStoppedOutside);
+  CHECK(w.observe(off(kPulseSettleMs + 1)) == PulseVerdict::kContinue);
+  CHECK(w.observe(off(kPulseSettleMs + 2)) == PulseVerdict::kStoppedOutside);
 }
 
 void testDidNotStart() {
@@ -127,7 +156,9 @@ void testUnknownDecidesNothing() {
   CHECK(w.observe(kUnknown) == PulseVerdict::kContinue);
   CHECK(w.observe(on(kPulseStartGraceMs + 100)) == PulseVerdict::kContinue);
   CHECK(w.observe(kUnknown) == PulseVerdict::kContinue);
-  CHECK(w.observe(off(kPulseStartGraceMs + 300)) == PulseVerdict::kStoppedOutside);
+  CHECK(w.observe(off(kPulseStartGraceMs + 300)) == PulseVerdict::kContinue);
+  CHECK(w.observe(kUnknown) == PulseVerdict::kContinue);  // and doesn't reset the count
+  CHECK(w.observe(off(kPulseStartGraceMs + 500)) == PulseVerdict::kStoppedOutside);
 }
 
 void testRestart() {
@@ -149,7 +180,8 @@ void testClockWrap() {
   w.begin(0xFFFFFF00u);
   CHECK(w.observe(on(0xFFFFFF00u + 100)) == PulseVerdict::kContinue);  // settling
   CHECK(w.observe(on(0x00000400u)) == PulseVerdict::kContinue);        // 1280 ms: armed
-  CHECK(w.observe(off(0x00000500u)) == PulseVerdict::kStoppedOutside);
+  CHECK(w.observe(off(0x00000500u)) == PulseVerdict::kContinue);
+  CHECK(w.observe(off(0x00000600u)) == PulseVerdict::kStoppedOutside);
 }
 
 }  // namespace
@@ -158,6 +190,8 @@ int main() {
   testReadOutput();
   testNormalPulse();
   testStoppedOutside();
+  testOneOddFrameIsIgnored();
+  testOutcome();
   testStopRightAfterSettle();
   testDidNotStart();
   testEarlyFramesIgnored();

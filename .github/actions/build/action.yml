@@ -1,5 +1,5 @@
 name: Test and build
-description: Set up a pinned PlatformIO, run the host tests, build the firmware (web UI included).
+description: Set up the pinned tools, run every test and the analyser, build the firmware (web UI included).
 
 inputs:
   cache:
@@ -21,18 +21,31 @@ runs:
         key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
         restore-keys: platformio-${{ runner.os }}-
 
-    - name: Install PlatformIO
+    - name: Install the Python tools
       shell: bash
-      run: pip install platformio==6.2.0
+      run: pip install --require-hashes -r tools/ci/requirements.txt
 
-    - name: Host unit tests
+    # The firmware's sources on this machine, with memory and undefined-behaviour checks.
+    - name: Firmware tests
       shell: bash
       run: pio test -e native -e native_tls
 
-    - name: Check the web UI script
+    - name: Static analysis
       shell: bash
-      run: node --check data/app.js
+      run: tools/ci/analyse.sh
+
+    - name: Web page tests
+      shell: bash
+      run: node --test test/page/*.test.mjs
+
+    - name: Release tool tests
+      shell: bash
+      run: python3 -m unittest discover -s test/tools
 
     - name: Build the firmware (web UI included)
       shell: bash
       run: pio run
+
+    - name: Room left in the update slot
+      shell: bash
+      run: python3 tools/release/slot_space.py .pio/build/esp32c3/firmware.bin

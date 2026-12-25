@@ -9,6 +9,7 @@
 #include <Update.h>
 #include <mbedtls/sha256.h>
 
+#include <atomic>
 #include <string>
 
 #include "fw_marker.h"
@@ -35,7 +36,13 @@ class OtaUpdater {
   // Cancel an in-progress update and roll back; `reason` becomes lastError().
   void abort(const char* reason = "aborted");
 
-  bool isActive() const { return active_; }
+  // An upload is being written. No fog may be started meanwhile: flash erases
+  // stall the CPU, and the update ends in a restart. Thread-safe.
+  bool isActive() const { return active_.load(); }
+  // The running firmware has not been confirmed yet (boot_trial.h). The other slot
+  // still holds the version to go back to, so begin() refuses. Thread-safe.
+  void setOnTrial(bool onTrial) { onTrial_.store(onTrial); }
+  bool onTrial() const { return onTrial_.load(); }
   // True when every image must carry a valid signature (production builds).
   bool signatureRequired() const;
   // True only after end() verified a complete image; false after any failure.
@@ -47,7 +54,8 @@ class OtaUpdater {
   void captureError(const char* context);
   bool verifySignature(const uint8_t* hash32);
 
-  bool active_ = false;
+  std::atomic<bool> active_{false};
+  std::atomic<bool> onTrial_{false};
   bool committed_ = false;  // an image has been made bootable; no more until reboot
   bool succeeded_ = false;
   size_t written_ = 0;

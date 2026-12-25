@@ -14,7 +14,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "json_out.h"
 #include "mqtt_client.h"
+#include "mqtt_state.h"
 
 namespace fogger {
 namespace {
@@ -30,6 +32,7 @@ constexpr uint32_t kPublisherPollMs = 100;
 // Fresh telemetry goes out at most once a second: status frames arrive 4-10
 // times a second, and publishing each one churns the heap (and the broker).
 constexpr uint32_t kMinStatePublishMs = 1000;
+constexpr uint32_t kResubscribeMs = 5000;  // ask again while the broker hasn't agreed
 constexpr int kKeepaliveSec = 30;
 constexpr int kNetworkTimeoutMs = 10000;
 constexpr int kMaxCommandBytes = 64;  // our command payloads are tiny
@@ -191,7 +194,11 @@ void MqttHa::onEvent(void* self, const char* /*base*/, int32_t id, void* data) {
         break;
       case MQTT_EVENT_DISCONNECTED:
         mqtt->connected_.store(false);
+        mqtt->subscribed_.store(false);
         log_w("mqtt: disconnected; retrying");
+        break;
+      case MQTT_EVENT_SUBSCRIBED:
+        mqtt->onSubscribed(data);
         break;
       case MQTT_EVENT_DATA:
         mqtt->onData(data);
@@ -208,9 +215,10 @@ void MqttHa::onEvent(void* self, const char* /*base*/, int32_t id, void* data) {
 }
 
 void MqttHa::onConnected() {
+  subscribed_.store(false);
+  onlinePending_.store(false);
   setError("");
   log_i("mqtt: connected to broker");
-  publish(availTopic_, "online", /*retain=*/true);
   // Discovery is the big allocation here; if it runs out of memory, still
   // subscribe below, or STOP / power-off over MQTT would be lost until the next
   // reconnect.
@@ -221,13 +229,11 @@ void MqttHa::onConnected() {
   }
   // Delete retained commands at the broker before subscribing (an empty retained
   // publish clears one). Any that still arrive are dropped by their retain flag.
-  bool subscribed = true;
   for (const std::string* topic :
        {&fogSetTopic_, &densitySetTopic_, &fanSetTopic_, &powerSetTopic_}) {
     publish(*topic, "", /*retain=*/true);
-    subscribed &= esp_mqtt_client_subscribe_single(asClient(client_), topic->c_str(), 0) >= 0;
   }
-  if (!subscribed) setError("connected, but subscribing to the command topics failed");
+  requestSubscription();  // the publisher task asks again if this gets no answer
   connected_.store(true);
   statePending_.store(true);  // the publisher task sends the current state now
 
@@ -238,6 +244,37 @@ void MqttHa::onConnected() {
           (unsigned)uxTaskGetStackHighWaterMark(nullptr), (unsigned)esp_get_free_heap_size(),
           (unsigned)esp_get_minimum_free_heap_size());
   }
+}
+
+// All command topics in one message, so there is one answer for all of them.
+void MqttHa::requestSubscription() {
+  subscribeAskedMs_.store(millis());
+  const esp_mqtt_topic_t topics[] = {{fogSetTopic_.c_str(), 0},
+                                     {densitySetTopic_.c_str(), 0},
+                                     {fanSetTopic_.c_str(), 0},
+                                     {powerSetTopic_.c_str(), 0}};
+  constexpr int kCount = sizeof(topics) / sizeof(topics[0]);
+  if (esp_mqtt_client_subscribe_multiple(asClient(client_), topics, kCount) < 0) {
+    log_w("mqtt: could not ask for the command topics; trying again");
+  }
+}
+
+void MqttHa::onSubscribed(void* event) {
+  const auto* ev = static_cast<esp_mqtt_event_handle_t>(event);
+  bool refused =
+      ev->error_handle != nullptr && ev->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED;
+  for (int i = 0; i < ev->data_len; ++i) {  // one return code per topic; 0x80 and up: refused
+    refused = refused || static_cast<uint8_t>(ev->data[i]) >= 0x80;
+  }
+  if (refused) {
+    setError("the broker refuses the command topics (check its access rules)");
+    log_w("mqtt: %s", "the broker refuses the command topics; STOP over MQTT won't work");
+    return;
+  }
+  // Flags first: nothing below may keep them from being set.
+  onlinePending_.store(true);
+  subscribed_.store(true);
+  setError("");
 }
 
 void MqttHa::onData(void* event) {
@@ -313,19 +350,34 @@ void MqttHa::runPublisher() {
       esp_mqtt_client_stop(asClient(client_));
       clientRunning = false;
       connected_.store(false);
+      subscribed_.store(false);
       log_i("mqtt: paused (no Wi-Fi)");
     }
-    if (!connected_.load()) continue;
-    // Fresh telemetry at most once a second, plus a periodic heartbeat. The
-    // flag is cleared before publishCurrentState() copies the snapshot, so a
-    // frame landing in between is still in what goes out.
-    const uint32_t now = millis();
-    const bool heartbeatDue = (int32_t)(now - nextPublishMs_) >= 0;
-    const bool freshDue = statePending_.load() && now - lastPublishMs_ >= kMinStatePublishMs;
-    if (freshDue || heartbeatDue) {
-      statePending_.store(false);
-      publishCurrentState();
+    if (connected_.load()) servicePublisher();
+  }
+}
+
+void MqttHa::servicePublisher() {
+  const uint32_t now = millis();
+  if (!subscribed_.load() && now - subscribeAskedMs_.load() >= kResubscribeMs) {
+    requestSubscription();
+  }
+  try {
+    // "online" promises that commands arrive, so it waits for the subscription.
+    if (onlinePending_.load() && publish(availTopic_, "online", /*retain=*/true)) {
+      onlinePending_.store(false);
     }
+  } catch (const std::bad_alloc&) {
+    log_w("mqtt: out of memory; still to publish: online");
+  }
+  // Fresh telemetry at most once a second, plus a periodic heartbeat. The
+  // flag is cleared before publishCurrentState() copies the snapshot, so a
+  // frame landing in between is still in what goes out.
+  const bool heartbeatDue = (int32_t)(now - nextPublishMs_) >= 0;
+  const bool freshDue = statePending_.load() && now - lastPublishMs_ >= kMinStatePublishMs;
+  if (freshDue || heartbeatDue) {
+    statePending_.store(false);
+    publishCurrentState();
   }
 }
 
@@ -342,13 +394,11 @@ void MqttHa::publishDiscovery() {
   const std::string stateTopic = deviceTopic("state");
 
   auto emit = [&](const char* component, const char* object, const char* name,
-                  std::function<void(JsonDocument&)> extra) {
+                  const std::function<void(JsonDocument&)>& extra) {
     JsonDocument doc;
     addCommon(doc, cfg_, name, object, stateTopic, availTopic_);
     extra(doc);
-    std::string out;
-    serializeJson(doc, out);
-    publishDiscoveryEntity(component, object, out);
+    publishDiscoveryEntity(component, object, jsonText(doc));
   };
   // An empty retained config deletes an entity from HA.
   auto remove = [&](const char* component, const char* object) {
@@ -471,40 +521,18 @@ void MqttHa::publishDiscovery() {
   });
 }
 
-std::string MqttHa::stateJson(const FoggerSnapshot& snap) const {
-  const StatusFrame& f = snap.status;
-  char fault[8];
-  snprintf(fault, sizeof(fault), "0x%04x", f.faultMirror);
-
-  JsonDocument doc;
-  doc["fog"] = f.isFogging() ? "ON" : "OFF";
-  doc["density"] = f.density;
-  doc["fan"] = f.fan;
-  doc["batt_min"] = f.batteryMin();
-  doc["batt_a"] = f.batteryA;
-  doc["batt_b"] = f.batteryB;
-  doc["charger"] = f.chargerPresent ? "true" : "false";
-  doc["charge_done"] = f.chargeComplete ? "true" : "false";
-  doc["fault"] = fault;
-  doc["link"] = linkStateName(snap.link);
-  doc["rssi"] = snap.rssi;
-  doc["connected"] = snap.connected;
-  if (cfg_.time != nullptr && cfg_.time->synced()) {
-    doc["time"] = cfg_.time->isoUtc();  // ISO-8601, HA timestamp device_class
-  }
-
-  std::string out;
-  serializeJson(doc, out);
-  return out;
-}
-
 void MqttHa::publishState(const FoggerSnapshot& snap) {
   if (!started_) return;
+  bool changed = false;
   {
     Lock lock(mux_.load());
+    changed = snap.framesParsed != lastSnap_.framesParsed || snap.link != lastSnap_.link ||
+              snap.status.valid != lastSnap_.status.valid;
     lastSnap_ = snap;
   }
-  statePending_.store(true);  // the publisher task sends it on its next pass
+  // The publisher task sends it on its next pass; with nothing new, the heartbeat
+  // is enough.
+  if (changed) statePending_.store(true);
 }
 
 void MqttHa::publishCurrentState() {
@@ -518,7 +546,10 @@ void MqttHa::publishCurrentState() {
   // An uncaught bad_alloc on this task would abort the whole chip.
   bool sent = false;
   try {
-    sent = publish(deviceTopic("state"), stateJson(snap), /*retain=*/true);
+    const bool haveTime = cfg_.time != nullptr && cfg_.time->synced();
+    sent = publish(deviceTopic("state"),
+                   mqttStateJson(snap, haveTime ? cfg_.time->isoUtc() : std::string()),
+                   /*retain=*/true);
     if (!sent) log_w("mqtt: state publish failed");
   } catch (const std::bad_alloc&) {
     log_w("mqtt: out of memory; state publish skipped");

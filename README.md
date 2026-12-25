@@ -19,13 +19,16 @@ Wi-Fi, timed fog programs, and an optional Home Assistant integration over MQTT.
   with a 60 s per-pulse and 2-hour total cap.
 - A time limit for fog started by hand or from Home Assistant: 10 minutes, or
   1 to 120 in Settings.
+- Stops the machine whenever it connects, so fog left over from a dropped link or a
+  restart ends.
 - Finds machines nearby and remembers the one you pick; reconnects on its own.
 - Powers the machine off, as its remote does. Switching it back on needs the
   machine's own button.
 - Signal bars for Wi-Fi and the machine link in the top bar (dBm on hover).
 - Wi-Fi setup through a captive portal on its own open setup network.
 - Home Assistant discovery over MQTT. Remote start is off unless you allow it.
-- Signed over-the-air updates with downgrade protection.
+- Signed over-the-air updates with downgrade protection; an update that doesn't work
+  is rolled back.
 
 ## What you need
 
@@ -68,14 +71,18 @@ pio run -t upload       # build and flash the firmware (web UI included) over US
 1. Power the board. With no Wi-Fi saved, it opens an open Wi-Fi network named
    `wraith-xxxxxx`, for setup only.
 2. Join it from a phone. The setup page opens (or browse to `http://192.168.4.1`).
-   Pick your network and enter its password. Over the setup network nothing but
-   Wi-Fi setup works, so a neighbour who joins it can't control the machine.
+   Pick your network and enter its password. Over the setup network only Wi-Fi
+   setup and STOP work, so a neighbour who joins it can't start fog.
 3. Open `http://wraith-xxxxxx.local` (or the IP from your router). In
-   **Settings → Fog machine**, pick your machine.
+   **Settings → Fog machine**, pick your machine. The time zone is set from your
+   browser the first time.
+
+If Wraith can't reach a saved network, it opens the setup network again only within
+the first 10 minutes after power-on: unplug it and plug it back in.
 
 ## Using it
 
-- **Control**: start (asks to confirm), stop, density, fan, and timed programs.
+- **Control**: start (tap twice, not too quickly), stop, density, fan, and timed programs.
   The machine's last report shows as a banner above; × hides it until the
   machine reports something else.
 - **Settings**: Wi-Fi (connect, or forget it to rerun setup), fog machine
@@ -91,51 +98,67 @@ pio run -t upload       # build and flash the firmware (web UI included) over US
   anything that can publish to the broker can switch the machine off.
 - **Scripts**: see the HTTP API in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#http-api).
   For example, to stop:
-  `curl -X POST -H 'X-Requested-With: fogger' http://wraith.local/api/fog/stop`
+  `curl -X POST -H 'X-Requested-With: fogger' http://wraith-xxxxxx.local/api/fog/stop`
 
 ## Updating over Wi-Fi
 
 The device only installs firmware signed with the project's key, and refuses
-an older build than it has run. The web UI is built into the firmware, so an
+an older build than has worked on it. The web UI is built into the firmware, so an
 update brings both.
+
+Keep Wraith powered for a minute after an update: until the new firmware has run that
+long with a network, any restart brings the previous one back. Settings → Firmware
+update shows when it is done.
 
 - **A release**: in Settings → Firmware update, pick
   `wraith-<version>-esp32c3-firmware.bin` and its `.sig`.
-- **From source**: `pio run -t ota` builds, signs and uploads to `wraith.local`
-  (set `custom_ota_host` in `platformio.ini`, or run with
-  `WRAITH_HOST=<ip or name.local>`). Signing needs the private key at
+- **From source**: `WRAITH_HOST=<ip or wraith-xxxxxx.local> pio run -t ota` builds,
+  signs and uploads (or set `custom_ota_host` in `platformio.ini`). Signing needs the private key at
   `tools/ota/ota_private_key.pem`; see [Signing](#signing).
 
 ## Development
 
 ```
-pio run                            # build (stamps the build number, signs if the key is present)
+pio run                            # build (stamps the build number; never signs)
 pio run -t upload                  # flash the firmware (web UI included) over USB
-pio run -t ota                     # build, sign and install over Wi-Fi
-pio test -e native -e native_tls   # host unit tests
+pio run -t sign                    # build and sign, for an update through the page
+pio run -t ota                     # build, sign and install over Wi-Fi (WRAITH_HOST)
 pio device monitor                 # serial console: logs, `stop`, `status`, `poweroff`
+
+pio test -e native -e native_tls   # the firmware's sources, run on this computer
+tools/ci/analyse.sh                # static analysis (needs clang-tidy)
+node --test test/page/*.test.mjs   # the web page
+python3 -m unittest discover -s test/tools   # release and signing tools, pinned versions
 ```
+
+CI runs all of them. `pip install --require-hashes -r tools/ci/requirements.txt`
+installs its PlatformIO and clang-tidy.
 
 - **Build numbers** are automatic: the UTC build time as `yymmddHHMM` (e.g.
   `2610151253`), reported as `fw_build` by `/api/status`. To rebuild a specific
   one: `WRAITH_FW_BUILD=2610151253 pio run`.
-- **Versions are pinned**: the platform to a pioarduino release tag (Arduino
-  core 3.3.12), the libraries to patch releases (`~X.Y.Z`) in `platformio.ini`.
+- **Versions are exact**: the platform is pinned to a commit (Arduino core 3.3.12)
+  and the libraries to one version each in `platformio.ini`, the Python tools with
+  hashes in `tools/ci/requirements.txt`. The build changes AsyncTCP in one place
+  (`tools/library_fixes.py`) and stops if that version isn't the one it knows.
+  Dependabot can't read `platformio.ini`, so
+  run `pio pkg outdated` now and then, and before a release.
 - **Layout**:
 
   | Path | What |
   |---|---|
   | `src/`, `include/` | Firmware (modules are described in [ARCHITECTURE.md](docs/ARCHITECTURE.md)) |
   | `data/` | Web UI; compiled into the firmware, gzipped, at build time |
-  | `test/` | Host unit tests (protocol, MQTT settings, program watch) |
-  | `tools/` | Build-number stamping, web UI embedding, OTA signing and upload, release packaging |
+  | `test/` | Tests: the firmware against stand-ins and a model machine (`support/`), the web page (`page/`), the tools (`tools/`) |
+  | `tools/` | Build-number stamping, the AsyncTCP change, web UI embedding, OTA signing and upload, release packaging and checks, CI |
   | `docs/` | [The BLE protocol](docs/PROTOCOL.md) and [architecture, safety and interfaces](docs/ARCHITECTURE.md) |
 
 ### Signing
 
-`tools/ota/ota_private_key.pem` (never committed) signs every build; its public
-half is compiled into `src/ota_signing.h` and devices trust only that key.
-Without the file you can still build and flash over USB; signing is skipped.
+`tools/ota/ota_private_key.pem` (never committed) signs what `pio run -t sign` and
+`-t ota` build; its public half is compiled into `src/ota_signing.h` and devices
+trust only that key. A plain build never uses it, so without the file you can still
+build and flash over USB.
 
 - **Don't** run `tools/ota/gen_keys.sh` for this project: a new key means
   re-flashing every device over USB with the new public key.
@@ -143,7 +166,8 @@ Without the file you can still build and flash over USB; signing is skipped.
   that signs releases.
 - `-DOTA_REQUIRE_SIGNATURE=0` in `build_flags` builds firmware that accepts
   unsigned updates. Bench use only: anyone on the network could then install
-  firmware that runs the fog machine.
+  firmware that runs the fog machine. Such a build carries a mark, and neither
+  `sign.sh` nor a release will sign it.
 
 ## Releases
 
@@ -152,13 +176,16 @@ Pushing a tag `vX.Y.Z` (`vX.Y.Z-rc.N` for a pre-release) on a commit in
 message: `git tag -a v1.0.0 -m v1.0.0 && git push origin v1.0.0`.
 
 1. Runs the tests and builds the firmware (web UI included) from fresh
-   downloads (no cache, no secrets).
-2. Packages the factory and firmware images and the public key, and
-   writes the release notes: install instructions plus a changelog from the
+   downloads (no cache, no secrets). The build fails if the firmware doesn't fit its
+   update slot and warns when less than 64 KB is left.
+2. Packages the factory and firmware images, the public key and the list of what
+   the firmware was built from (`-packages.txt`), and writes the release notes: install instructions plus a changelog from the
    commit messages since the previous tag ([git-cliff](https://git-cliff.org),
    `cliff.toml`).
-3. In a separate job that alone can read the key, checks that the key matches
-   `src/ota_signing.h` and that the firmware embeds it, signs the firmware and a
+3. In a separate job that alone can read the key, checks the package
+   (`tools/release/check_release.py`: exactly the expected files, not a bench build,
+   the factory image holds the same firmware, which embeds the key in
+   `src/ota_signing.h`) and that the signing key matches, signs the firmware and a
    `SHA256SUMS` file, verifies both, and publishes the GitHub release.
 
 One-time setup on GitHub, so that only release tags can reach the key:
@@ -175,9 +202,10 @@ One-time setup on GitHub, so that only release tags can reach the key:
    create, update or delete.
 
 Running the workflow by hand is a dry run: it builds and packages without
-publishing. Actions are pinned to commit SHAs; Dependabot proposes updates.
+publishing. Actions are pinned to commit SHAs and Python tools to hashes; Dependabot
+proposes updates for both.
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org)
 (`feat:`, `fix:`, `docs:`, `build:` ...), which is what the changelog groups by.
-Every push and pull request also runs [CI](.github/workflows/ci.yml): tests and
-an unsigned build.
+Every push and pull request also runs [CI](.github/workflows/ci.yml): the tests,
+static analysis and an unsigned build.

@@ -27,12 +27,6 @@ class TimeKeeper {
   // Change the timezone at runtime without restarting SNTP.
   void applyTimezone(const std::string& tz);
 
-  // Best-effort: query an IP-geolocation service for the current UTC offset and
-  // return it as a FIXED-offset POSIX TZ (e.g. "GMT-1"). Requires STA network.
-  // Returns "" on any failure. Fixed offset = correct now, but no future DST
-  // transitions; the user can still set a full POSIX TZ with DST rules.
-  std::string guessTimezoneViaIp();
-
   // True once a plausible real time has been acquired.
   bool synced() const;
 

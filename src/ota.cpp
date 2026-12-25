@@ -15,6 +15,15 @@ constexpr size_t kRsa2048SigBytes = 256;  // our signer key is RSA-2048
 
 bool OtaUpdater::signatureRequired() const { return kOtaRequireSignature; }
 
+namespace {
+// Only in the image of a bench build, where tools/ota/sign.sh and the release
+// check look for it: such an image must never be signed. Not log_w(), which a lower
+// log level would remove, and the text with it.
+void warnIfBenchBuild() {
+  if constexpr (!kOtaRequireSignature) Serial.println("ota: WRAITH-UNSIGNED-BENCH-BUILD");
+}
+}  // namespace
+
 void OtaUpdater::captureError(const char* context) {
   error_ = std::string(context) + ": " + Update.errorString();
   log_e("ota: %s", error_.c_str());
@@ -30,7 +39,15 @@ bool OtaUpdater::begin(size_t contentLength) {
     log_w("ota: %s", error_.c_str());
     return false;
   }
-  if (active_) return false;  // one update at a time
+  if (active_) {  // one update at a time
+    error_ = "another update is in progress";
+    return false;
+  }
+  if (onTrial_) {
+    error_ = "the last update is still being checked; try again in a minute";
+    log_w("ota: %s", error_.c_str());
+    return false;
+  }
   error_.clear();
   signatureB64_.clear();
   written_ = 0;
@@ -50,6 +67,7 @@ bool OtaUpdater::begin(size_t contentLength) {
   }
   marker_.reset();  // start scanning the new image for its build number
   active_ = true;
+  warnIfBenchBuild();
   log_i("ota: started (len=%u, signed=%d)", (unsigned)contentLength,
         (int)kOtaRequireSignature);
   return true;

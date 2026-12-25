@@ -51,7 +51,6 @@ jobs:
 
       - name: Changelog
         run: |
-          pip install git-cliff==2.14.2
           if [ "$GITHUB_REF_TYPE" = tag ]; then range=--current; else range=--unreleased; fi
           { echo; git cliff "$range" --strip header; } >> release/notes.md
           cat release/notes.md >> "$GITHUB_STEP_SUMMARY"
@@ -84,11 +83,16 @@ jobs:
           name: release
           path: release
 
-      # Everything is checked against the public key in the checked-out source
-      # (src/ota_signing.h), not the build's copy: the secret must be its
-      # private half, and the firmware must embed it, or nothing is signed.
-      # The key file exists only during this step.
-      - name: Check and sign
+      # The package comes from the other job, and a signature vouches for all of it:
+      # only exactly the expected files, holding what the checked-out source
+      # describes, may go on. See tools/release/check_release.py.
+      - name: Check the package
+        run: python3 tools/release/check_release.py release/assets "$GITHUB_REF_NAME"
+
+      # The secret must be the private half of the public key in the checked-out
+      # source (src/ota_signing.h), or nothing is signed. The key file exists only
+      # during this step.
+      - name: Check the key and sign
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: |
@@ -106,12 +110,6 @@ jobs:
           python3 tools/release/signing_key.py public-key > "$trusted"
           if ! cmp -s <(openssl pkey -in "$key" -pubout) <(openssl pkey -pubin -in "$trusted" -pubout); then
             echo "::error::OTA_SIGNING_KEY is not the private half of the key in src/ota_signing.h"
-            exit 1
-          fi
-          python3 tools/release/signing_key.py check-firmware release/assets/wraith-*-firmware.bin
-          if ! cmp -s <(openssl pkey -pubin -in release/assets/ota_public_key.pem -pubout) \
-                      <(openssl pkey -pubin -in "$trusted" -pubout); then
-            echo "::error::The packaged ota_public_key.pem is not the key in src/ota_signing.h"
             exit 1
           fi
 

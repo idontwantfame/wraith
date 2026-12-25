@@ -7,7 +7,8 @@ increasing, and it fits the 32-bit build field of the image marker
 make it go backwards.
 
 Set the WRAITH_FW_BUILD environment variable to build a specific number
-instead (e.g. to reproduce a released image byte for byte).
+instead (e.g. to rebuild a release: its -packages.txt lists the exact versions of
+everything else that went into it).
 
 Only src/fw_version.cpp gets the define, so a new number recompiles that one
 file and relinks, instead of rebuilding the whole project.

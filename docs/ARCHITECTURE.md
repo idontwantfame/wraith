@@ -18,17 +18,22 @@ optional MQTT / Home Assistant integration over Wi-Fi.
 | Module | Role |
 |---|---|
 | `fogger_protocol.h` | Wire protocol: command builders, status parser, stream reassembler. No Arduino dependencies, so it is host-tested. |
-| `fogger_ble` | NimBLE central: scan, connect / reconnect, commands queued and written from `loop()`, a latched STOP; reads the live link's signal every 2 s. |
-| `sequencer` | Timed programs (on / off / repeat) with safety caps. |
-| `run_limit.h` | The time limit for a fog run (host-tested). |
-| `setup_access.h` | What the open setup network may do (host-tested). |
-| `web_server` | ESPAsyncWebServer: the UI (compiled into the firmware from `data/` by `tools/web_assets.py`, served gzipped), `/api/*`, the `/ws` status push, the captive portal, signed OTA. |
-| `mqtt_ha`, `mqtt_settings.h` | ESP-IDF esp-mqtt client on its own task, Home Assistant discovery, settings validation (host-tested). |
+| `fogger_ble`, `fogger_commands.cpp` | NimBLE central: scan, connect / reconnect; commands queued and written from `loop()`, a latched STOP. Reads the live link's signal every 2 s. |
+| `sequencer`, `program_watch.h` | Timed programs (on / off / repeat) with safety caps; notices when the machine's output disagrees with the program. |
+| `run_limit.h`, `stop_confirm.h` | The time limit for a fog run; whether a delivered STOP really ended the fog. |
+| `setup_access.h` | What the open setup network may do. |
+| `web_server`, `web_routes_*.cpp` | ESPAsyncWebServer: the UI (compiled into the firmware from `data/` by `tools/web_assets.py`, served gzipped), `/api/*` (fog, settings, OTA), the `/ws` status push, the captive portal. |
+| `web_http`, `json_fields.h`, `json_out.h` | How requests are read (complete bodies, typed fields) and answers written, also when memory is short. |
+| `mqtt_ha`, `mqtt_settings.h`, `mqtt_state.h` | ESP-IDF esp-mqtt client on its own task, Home Assistant discovery, settings validation, the published state. |
 | `wifi_mgr` | Station mode with an open, setup-only access point as fallback, captive portal, mDNS. Joins the strongest access point of the network (full scan, sorted by signal); no roaming afterwards. |
-| `ota`, `ota_signing.h`, `fw_marker.h`, `fw_version` | Signature-checked OTA, the embedded build number, the downgrade floor. |
+| `ota`, `ota_signing.h`, `fw_marker.h`, `fw_version`, `boot_trial.h` | Signature-checked OTA, the embedded build number, the downgrade floor, the trial of new firmware. |
 | `config` | Settings in NVS behind one writer lock. |
-| `timekeeper` | SNTP, POSIX time zone, optional time-zone guess from the public IP. |
-| `main.cpp` | Wiring, the boot sequence, the serial console (`stop`, `x`, `status`, `poweroff`). |
+| `timekeeper` | SNTP, POSIX time zone. The page works the zone out from the browser (`data/timezone.js`). |
+| `main.cpp` | Wiring, the boot sequence, the watchdog, the serial console (`stop`, `x`, `status`, `poweroff`). |
+
+All of it is tested on a computer: the real sources run against stand-ins for the
+Arduino core, NimBLE, the web server, NVS and MQTT, with a model fog machine
+(`test/support/`).
 
 Hardware-facing work (BLE writes, Wi-Fi changes) happens only on the `loop()`
 task; other tasks hand requests over through mutex-guarded or atomic state.
@@ -38,12 +43,21 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
 - Fog never starts by itself: not on boot, not on reconnect, not from a
   retained MQTT message.
 - **Stop always works**, from every interface, and is latched: it is retried
-  until the write succeeds and survives a link drop, so a stop requested while
-  disconnected is sent on reconnect. A stop also goes out before every reboot,
-  OTA and factory reset, and to the old machine before switching to another.
-  If the link drops while fogging, a stop is sent as soon as it reconnects.
+  until the machine has acknowledged it, and repeated if the machine's own report
+  still shows fog 2 s later. Without a link it waits, the answer says so
+  (`queued`), and the page points to the machine's own button.
+- **Every connect starts with a stop.** Whatever the machine was doing before
+  (a dropped link, a restarted controller), it is told to stop first. That
+  includes fog started with the original remote or the machine's own button.
+- A stop also goes out before every reboot, OTA and factory reset, and to the old
+  machine before switching to another. If that machine can't be reached, the
+  switch is refused until someone confirms it (`force`): a stop is only ever sent
+  to the machine it was meant for.
+- A stop overrides every start: it takes back the arm step, ends any program, and
+  the page doesn't send a start that was still on its way.
 - Starting is two-step on the server: `POST /api/fog/arm`, then
-  `POST /api/fog/start` within 8 s. The UI asks for confirmation.
+  `POST /api/fog/start` within 8 s. The UI asks for a second tap, and ignores one
+  that comes within 0.4 s (a double tap). No fog starts during an update.
 - **Fog started from Wraith ends by itself.** Fog started by hand or over MQTT is
   stopped after the limit in Settings (`run_limit.h`): 10 minutes by default,
   1 to 120, never unlimited. Starting again meanwhile doesn't extend the run, and
@@ -56,23 +70,38 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
 - **A program never restarts fog the machine stopped.** During each pulse it
   watches the machine's output byte (`program_watch.h`): if output stops early
   (the machine's button, its protection) or never starts, the program ends with
-  a stop, and `/api/status` says why (`program.last_stop`). Limit: the machine
+  a stop, and `/api/status` says why (`program.last_stop`). Pulses too short to
+  judge one by one end the program after two in a row without any output. If fog
+  already runs when a program starts, it is stopped first, so that the program
+  begins with its own pulse. Limit: the machine
   needs up to ~0.65 s to switch, so a stop in roughly the first second of a
   pulse, or just before its scheduled end, looks like the program's own; then
   the next pulse still starts. Short-pulse programs (e.g. 1 s strobe) should be
   stopped from Wraith.
 - Remote control over MQTT (start, density, fan) is off by default. Turning it
   on needs the device password. Stop is always accepted.
-- OTA is refused while fog runs or a stop is still pending.
+- OTA is refused while fog runs or a stop is still pending, and again just before
+  the new image is made bootable.
 - **Low memory must not reboot the controller.** The firmware is built with C++
   exceptions, so an uncaught `std::bad_alloc` on any task aborts the chip. On
   2026-10-22 one did: the web status push, then sent on every BLE frame, ran
-  the heap out while a browser loaded the UI. Status pushes (WebSocket and
-  MQTT) now go out at most once a second, and every path that builds status
-  JSON catches `bad_alloc` and skips that update. A WebSocket client may queue
+  the heap out while a browser loaded the UI. So every step of `loop()`, every web
+  handler and every callback on another task catches it, skips its work and is
+  tried again; a web request gets 503, or a closed connection when there isn't
+  room even for that. The web libraries don't catch it, so the build changes the
+  downloaded AsyncTCP (`tools/library_fixes.py`): running out inside them costs that
+  connection only. 1 KB is set aside for throwing the exception itself
+  (`wraithExceptionReserve()`; the SDK's default is none, which aborts). Lists
+  that others can fill (nearby machines and networks) are limited. Status pushes
+  (WebSocket and MQTT) go out at most once a second. A WebSocket client may queue
   at most 4 messages and is dropped when it stops reading (a dead page used to
-  hold ~38 KB). `/api/status` reports `heap`, `ws_clients` and `boot`
+  hold ~38 KB); pushes go to each client by its id, because the library's
+  `textAll()` reads freed memory when it drops one. `/api/status` reports `heap`, `ws_clients` and `boot`
   (reset reason, uptime).
+- **`loop()` must keep running**: it is what sends a stop. A Bluetooth operation
+  the machine doesn't answer is cut off by dropping the link (after 2 s for a
+  write, 10 s while connecting), and if `loop()` makes no pass for 45 s, a timer
+  restarts the controller, which then connects and sends a stop.
 - Power-off (web, API, serial, MQTT) is sent only while connected, never after
   a reconnect, so a machine someone just switched on is never switched straight
   back off. It ends any program first. Until the link drops (at most 15 s), fog
@@ -91,18 +120,21 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
 ## Security model
 
 - The web UI and API have no login: they are meant for a trusted LAN. Every
-  state-changing request needs an `X-Requested-With` header and a `Host` of the
-  device IP or `<hostname>.local` (CSRF / DNS-rebinding protection). JSON routes
-  are POST-only, and a strict Content-Security-Policy keeps radio-supplied names
-  (BLE, SSIDs) from running as code.
+  `/api` request, reads included, needs an `X-Requested-With` header, a `Host` of
+  the device IP or `<hostname>.local`, and no foreign `Origin` (CSRF /
+  DNS-rebinding protection); `/ws` needs the last two, as browsers can't add a
+  header there. JSON routes are POST-only and refuse chunked bodies (the web
+  library writes past its buffer on them), and a strict Content-Security-Policy
+  keeps radio-supplied names (BLE, SSIDs) from running as code.
 - The setup access point is **open**, so onboarding needs only a phone. It is
   up only while Wraith has no working Wi-Fi: first boot or after Forget Wi-Fi
   (until set up), or, with a network saved, when it fails three times **within
   the first 10 minutes after power-on** (it closes again after that once nobody
   is on it; later failures are just retried, so power-cycle Wraith to
-  reconfigure). While it is up, the server allows only `GET /api/status`,
-  `GET /api/wifi/scan`, `POST /api/wifi/connect` and the two stop routes
-  (`/api/fog/stop`, `/api/program/stop`), for every client (`setup_access.h`);
+  reconfigure; a restart of any other kind doesn't open it). While it is up, the server allows only `GET /api/status`,
+  `GET /api/wifi/scan`, `POST /api/wifi/connect`, the two stop routes
+  (`/api/fog/stop`, `/api/program/stop`) and the status push (`/ws`), for every
+  client (`setup_access.h`);
   everything else (starting fog, power-off, MQTT, OTA, settings) is refused.
   STOP is allowed because this network can appear while fog runs. Residual
   risks: the home Wi-Fi password typed during setup crosses the open network
@@ -118,7 +150,16 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
   remote-START channel, not the LAN.
 - OTA images must be signed (RSA-2048 / SHA-256); the signature is checked
   before the new image is made bootable. Each image carries a build number and
-  the device refuses anything older than the newest build it has run.
+  the device refuses anything older than the newest build that has worked on it.
+- **New firmware is on trial** until `loop()` has run for a minute with a network
+  up, or until someone restarts it from the page (`boot_trial.h`). If it restarts
+  before that, the bootloader goes back to the previous firmware, and only a
+  confirmed build raises the downgrade floor. No other update is accepted
+  meanwhile. Losing power in that minute also brings the previous firmware back,
+  and so does a restart while the saved network is out of reach.
+- Settings that belong together are written so that a power cut can't leave
+  remote START allowed for a broker it wasn't allowed for, or send an old
+  password to a new account.
 - MQTT: retained commands are ignored, and a retained `fog/set` is cleared on
   connect. TLS (`mqtts`, `wss`) is compiled out on the ESP32-C3 for lack of RAM
   (`WRAITH_MQTT_TLS=0`).
@@ -126,33 +167,37 @@ task; other tasks hand requests over through mutex-guarded or atomic state.
 
 ## HTTP API
 
-State-changing requests need an `X-Requested-With` header (any value) and take
-JSON bodies. `/ws` pushes the same JSON as `/api/status` about once a second.
+Every request needs an `X-Requested-With` header (any value). POST bodies are JSON
+with a `Content-Length`; a missing field or one of the wrong type is refused
+(400), not replaced by a default. Answers are `{"ok": true}` or
+`{"ok": false, "error": "..."}`. `/ws` pushes the same JSON as `/api/status` about
+once a second. It takes nothing: a client that sends anything, a ping included, is
+disconnected, because the library's parser isn't safe with input from the network.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/status` | Machine link, fog state (incl. `run_left_s` until the time limit), batteries, machine report, program (incl. `last_stop`), Wi-Fi (incl. access point `bssid` / `channel`), MQTT, `fw_build`, `heap` (`free`, `min_free` since boot, `max_block`), `boot` (`reason`, `reason_code`, `uptime_s`), `ws_clients` |
+| GET | `/api/status` | Machine link, fog state (incl. `run_left_s` until the time limit, `stop_pending`), batteries, machine report, program (incl. `last_stop`; `cycle` 0 while it stops earlier fog), Wi-Fi (incl. access point `bssid` / `channel`), MQTT, time (incl. `tz_chosen`), `fw_build`, `fw_confirmed` (false during the trial after an update), `heap` (`free`, `min_free` since boot, `max_block`), `boot` (`reason`, `reason_code`, `uptime_s`), `ws_clients` |
 | GET | `/api/config` | Saved settings (never returns passwords) |
 | POST | `/api/fog/arm`, `/api/fog/start` | Two-step fog start |
-| POST | `/api/fog/stop` | Stop fog and any program |
+| POST | `/api/fog/stop` | Stop fog and any program. `"queued": true` means there is no link and the stop is sent on the next connect |
 | POST | `/api/fog/limit` | `{"minutes": 1..120}`: longest fog run; applies at once |
 | POST | `/api/density` | `{"value": 8000..40000}` |
 | POST | `/api/fan` | `{"value": 35..100}` |
 | POST | `/api/program/start` | `{"on_sec", "off_sec", "repeats"}`; needs the arm step like a start |
-| POST | `/api/program/stop` | Cancel the program and stop |
+| POST | `/api/program/stop` | The same |
 | GET | `/api/machines` | Discovered machines and the saved target |
-| POST | `/api/machine/select`, `/api/machine/disconnect` | `{"mac"}` / clear the target |
+| POST | `/api/machine/select`, `/api/machine/disconnect` | `{"mac"}` / clear the target. While a stop for the current machine can't be delivered: refused with `"stop_pending": true`, unless forced (`"force": true` in the body / `?force=1`) |
 | POST | `/api/machine/power_off` | Stop any program and switch the machine off (one-way: its own button switches it on) |
 | GET | `/api/wifi/scan` | Cached networks (`?force=1` rescans) |
 | POST | `/api/wifi/connect` | `{"ssid", "pass"}` |
 | POST | `/api/wifi/forget` | Forget the saved network and restart into the setup access point; refused while fog runs |
 | POST | `/api/mqtt` | Broker settings; reboots. `device_password` is needed to allow remote control (the first time, it sets it; 8+ characters). |
-| POST | `/api/hostname`, `/api/time`, `/api/time/guess` | mDNS name; time zone and NTP server; time-zone guess |
+| POST | `/api/hostname`, `/api/time` | mDNS name; time zone (POSIX) and NTP server (kept if left out) |
 | POST | `/api/ota?sig=<url-encoded base64>` | Multipart upload of `firmware.bin` |
 | POST | `/api/reboot`, `/api/factory_reset` | Reboot; erase settings, device password included (keeps the OTA floor) |
 
 Example, stop from a script:
-`curl -X POST -H 'X-Requested-With: fogger' http://wraith.local/api/fog/stop`
+`curl -X POST -H 'X-Requested-With: fogger' http://wraith-xxxxxx.local/api/fog/stop`
 
 ## MQTT / Home Assistant
 
@@ -161,8 +206,8 @@ device id is `wraith-xxxxxx` (from the chip's MAC).
 
 | Topic | Direction | Payload |
 |---|---|---|
-| `.../state` | device → broker, retained | JSON: `fog`, `density`, `fan`, `batt_a`, `batt_b`, `batt_min`, `charger`, `charge_done`, `fault`, `link`, `rssi`, `connected`, `time`. Sent at most once a second when telemetry changes, and every 5 s regardless. |
-| `.../status` | device → broker | Availability: `online` / `offline` |
+| `.../state` | device → broker, retained | JSON: `fog`, `density`, `fan`, `batt_a`, `batt_b`, `batt_min`, `charger`, `charge_done`, `fault`, `link`, `rssi`, `connected`, `time`. The machine's values are `null` while there is no link to it. Sent at most once a second when something changes, and every 5 s regardless. |
+| `.../status` | device → broker, retained | Availability: `online` once the command topics are subscribed (asked again every 5 s until they are) / `offline` |
 | `.../fog/set` | broker → device | `ON` / `OFF` (`ON` only when remote control is allowed) |
 | `.../density/set`, `.../fan/set` | broker → device | Raw values as above (only when remote control is allowed) |
 | `.../power/set` | broker → device | `OFF` switches the machine off (always accepted, like stop) |
@@ -218,7 +263,22 @@ Passed in attended tests on 2026-10-22 (builds 2610212053 to 2610221112):
 
 Still to verify:
 
-- The 10-minute fallback window (needs the router unreachable).
+- Everything changed after build 2610221112, which so far has run only in the tests
+  on a computer. With someone at the machine:
+  - the time limit (set 1 minute), and STOP from the setup network;
+  - STOP on connect: start fog with the machine's button while Wraith is off, then
+    power Wraith; restart Wraith and drop the link during fog;
+  - Disconnect and switching machines during fog, with the machine in and out of
+    range;
+  - a short-pulse program with the tank out ends after two pulses; a program
+    started during fog stops it first;
+  - an update on a spare device: confirmed after a minute (`fw_confirmed`), and
+    back to the previous firmware when power is cut before that;
+  - several browsers reloading at once, and a request with a thousand parameters
+    (`/?a&a&a...`): `boot.uptime_s` keeps rising;
+  - Home Assistant shows "unknown" values after the machine is switched off.
+- The 10-minute fallback window (needs the router unreachable), and that a restart
+  from the page doesn't open it.
 - How visibly the output differs across density / fan levels; how long a full
   charge lasts.
 - Onboarding on both iOS and Android.

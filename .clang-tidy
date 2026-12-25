@@ -1,0 +1,17 @@
+# Static analysis of src/, compiled for the host (tools/ci/analyse.sh). Any finding fails.
+# Left out: checks that object to ordinary embedded code (flags in ints, objects that
+# live as long as the program), and leaks, which that check wrongly sees inside
+# ArduinoJson (the tests look for leaks when they run on Linux).
+Checks: >
+  -*,
+  clang-analyzer-*,
+  bugprone-*,
+  performance-*,
+  misc-redundant-expression,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-signed-bitwise,
+  -bugprone-throwing-static-initialization,
+  -clang-analyzer-cplusplus.NewDeleteLeaks
+WarningsAsErrors: "*"
+HeaderFilterRegex: "/(src|include)/"

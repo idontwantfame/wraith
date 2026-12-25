@@ -24,5 +24,19 @@ if [[ ! -f "$KEY" ]]; then
 fi
 
 SIG="${IMG}.sig"
-openssl dgst -sha256 -sign "$KEY" "$IMG" | openssl base64 -A > "$SIG"
+rm -f "$SIG"  # never leave the signature of an earlier build next to this one
+
+# Firmware built with -DOTA_REQUIRE_SIGNATURE=0 accepts unsigned updates. Signed,
+# it could be installed on a real device and would switch its protection off.
+if grep -q -a -F 'WRAITH-UNSIGNED-BENCH-BUILD' "$IMG"; then
+  echo "refusing to sign $IMG: it was built with OTA_REQUIRE_SIGNATURE=0" >&2
+  exit 1
+fi
+
+# Written under another name first, so a failure leaves no half-made .sig.
+TMP="$(mktemp "${SIG}.XXXXXX")"
+trap 'rm -f "$TMP"' EXIT
+openssl dgst -sha256 -sign "$KEY" "$IMG" | openssl base64 -A > "$TMP"
+chmod 644 "$TMP"
+mv "$TMP" "$SIG"
 echo "wrote $SIG"

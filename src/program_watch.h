@@ -11,7 +11,9 @@
 // has had time to switch (kPulseSettleMs after the pulse starts) and before the
 // program's own STOP at the end of the pulse. So a machine-button stop during a
 // pulse shorter than about a second, or in the last moment of a pulse, is not
-// recognised; the next pulse then starts as scheduled.
+// recognised; the next pulse then starts as scheduled. A machine that refuses
+// pulses too short for kPulseStartGraceMs is recognised by several silent pulses
+// in a row instead (PulseWatch::outcome), down to kJudgedPulseMs.
 //
 // Pure logic (no Arduino), so it is host-tested (test/test_program_watch).
 #pragma once
@@ -44,6 +46,14 @@ constexpr uint32_t kPulseSettleMs = 1000;
 // A pulse whose output still reads off in a frame this long after its START
 // was refused.
 constexpr uint32_t kPulseStartGraceMs = 3000;
+// One odd status frame must not end anything: the output counts as off only once
+// this many different frames in a row say so.
+constexpr uint8_t kOffFramesNeeded = 2;
+// A pulse at least this long leaves time for frames after kPulseSettleMs, so it
+// can be judged as a whole when it ends.
+constexpr uint32_t kJudgedPulseMs = 1500;
+// Pulses in a row without any output before a program gives up.
+constexpr uint8_t kSilentPulsesToEnd = 2;
 // A status frame older than this is not trusted to describe the output now
 // (frames normally arrive every 0.1-0.25 s).
 constexpr uint32_t kOutputFreshMs = 1500;
@@ -56,12 +66,44 @@ inline OutputSample readOutput(bool connected, bool frameValid, bool outputActiv
   return {outputActive ? OutputReading::kOn : OutputReading::kOff, lastFrameMs};
 }
 
+// Counts different "off" frames in a row (the same frame is seen many times).
+class OffFrames {
+ public:
+  void reset() { count_ = 0; }
+  // True once kOffFramesNeeded frames in a row read off.
+  bool observe(const OutputSample& sample) {
+    if (sample.reading == OutputReading::kUnknown) return false;
+    if (sample.reading == OutputReading::kOn) {
+      count_ = 0;
+      return false;
+    }
+    if (count_ == 0 || sample.frameMs != lastMs_) {
+      lastMs_ = sample.frameMs;
+      if (count_ < kOffFramesNeeded) ++count_;
+    }
+    return count_ >= kOffFramesNeeded;
+  }
+
+ private:
+  uint8_t count_ = 0;
+  uint32_t lastMs_ = 0;
+};
+
+// What a finished pulse showed.
+enum class PulseOutcome : uint8_t {
+  kUnknown,  // no usable frame: decides nothing
+  kRan,      // output was seen on
+  kSilent,   // frames arrived and none showed output
+};
+
 class PulseWatch {
  public:
   // Call when the program sends START for a pulse.
   void begin(uint32_t nowMs) {
     startMs_ = nowMs;
+    judged_ = false;
     seenOn_ = false;
+    offs_.reset();
     active_ = true;
   }
   // Call when the pulse ends (the program's own STOP, or the program stops).
@@ -74,17 +116,25 @@ class PulseWatch {
     // older than the pulse reads as negative rather than wrapping.
     const int32_t sinceStart = static_cast<int32_t>(sample.frameMs - startMs_);
     if (sinceStart < static_cast<int32_t>(kPulseSettleMs)) return PulseVerdict::kContinue;
-    if (sample.reading == OutputReading::kOn) {
-      seenOn_ = true;
-      return PulseVerdict::kContinue;
-    }
+    judged_ = true;
+    const bool isOff = offs_.observe(sample);
+    if (sample.reading == OutputReading::kOn) seenOn_ = true;
+    if (!isOff) return PulseVerdict::kContinue;
     if (seenOn_) return PulseVerdict::kStoppedOutside;
     return sinceStart >= static_cast<int32_t>(kPulseStartGraceMs) ? PulseVerdict::kDidNotStart
                                                                   : PulseVerdict::kContinue;
   }
 
+  // What the pulse has shown so far; read it when the pulse ends.
+  PulseOutcome outcome() const {
+    if (seenOn_) return PulseOutcome::kRan;
+    return judged_ ? PulseOutcome::kSilent : PulseOutcome::kUnknown;
+  }
+
  private:
   uint32_t startMs_ = 0;
+  OffFrames offs_;
+  bool judged_ = false;  // a frame from after the settle time was seen
   bool seenOn_ = false;
   bool active_ = false;
 };

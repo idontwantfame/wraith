@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
+  <div class="top">
   <header class="topbar">
     <div class="brand">Wraith<span class="brand-sub">fog controller</span></div>
     <div class="topbar-right">
@@ -22,6 +23,8 @@
     </div>
   </header>
 
+  <div id="alertBanner" class="fault-banner alarm" role="alert" hidden><span id="alertText"></span></div>
+  </div>
   <div id="faultBanner" class="fault-banner" hidden>
     <span id="faultText"></span>
     <button id="faultDismiss" class="banner-x" aria-label="Hide this report until it changes">×</button>
@@ -90,7 +93,7 @@
       <p id="setupNotice" class="hint setup-notice" hidden>Setup mode: choose your Wi-Fi
         network below. Stopping fog works here too; everything else works once
         Wraith is on your network. Then
-        open <code>http://wraith.local</code> (or the name you gave it).</p>
+        open <code id="setupHost">http://wraith-xxxxxx.local</code>.</p>
       <p class="hint">Status: <code id="wifiState">…</code> · <code id="wifiIp">…</code></p>
       <ul id="wifiList" class="list"></ul>
       <div class="form">
@@ -170,7 +173,7 @@
       <div class="form">
         <input id="tz" placeholder="POSIX TZ (e.g. GMT0BST,M3.5.0/1,M10.5.0)" />
         <input id="ntp" placeholder="NTP server" value="pool.ntp.org" />
-        <button id="btnTzGuess" class="btn btn-ghost">Guess from IP</button>
+        <button id="btnTzBrowser" class="btn btn-ghost">Use my time zone</button>
         <button id="btnTimeSave" class="btn btn-primary" disabled>Save time settings</button>
       </div>
       <p class="hint">Timezone applies immediately; a new NTP server takes effect
@@ -179,6 +182,7 @@
         <code>EST5EDT,M3.2.0,M11.1.0</code> · UTC: <code>GMT0</code></p>
 
       <h2>Firmware update</h2>
+      <p class="hint" id="fwState"></p>
       <form id="otaForm" class="form">
         <label class="hint">Firmware image (.bin)</label>
         <input type="file" id="otaFile" accept=".bin" />
@@ -195,7 +199,7 @@
     </section>
   </main>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
   <script src="/app.js"></script>
 </body>
 </html>

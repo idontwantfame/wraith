@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "run_limit.h"
+#include "stop_confirm.h"
 
 namespace {
 
@@ -27,6 +28,8 @@ using fogger::OutputSample;
 using fogger::RunLimit;
 using fogger::runLimitMs;
 using fogger::runLimitOrDefault;
+using fogger::kStopConfirmMs;
+using fogger::StopConfirm;
 
 constexpr uint32_t kMinute = 60000;
 constexpr uint32_t kLimit = 10 * kMinute;
@@ -105,6 +108,8 @@ void testMachineStoppedItself() {
   RunLimit r;
   r.start(0);
   CHECK(!r.observe(on(2000)));
+  CHECK(!r.observe(off(3 * kMinute - 200)));  // one odd frame ends nothing
+  CHECK(r.remainingMs(3 * kMinute, kLimit) > 0);
   CHECK(r.observe(off(3 * kMinute)));         // reported once, so it gets one STOP
   CHECK(!r.observe(off(3 * kMinute + 200)));
   CHECK(r.remainingMs(3 * kMinute, kLimit) == 0);
@@ -118,6 +123,7 @@ void testRefusedStart() {
   r.start(0);
   r.observe(off(500));  // switching lag: still counted as running
   CHECK(r.remainingMs(500, kLimit) > 0);
+  r.observe(off(3300));
   CHECK(r.observe(off(3500)));  // never came on
   CHECK(r.remainingMs(3500, kLimit) == 0);
 }
@@ -137,6 +143,7 @@ void testSlowStartWrite() {
   RunLimit refused;
   refused.start(0);
   refused.startDelivered(3500);
+  refused.observe(off(3500 + 2800));
   refused.observe(off(3500 + 3000));
   CHECK(refused.remainingMs(6500, kLimit) == 0);
   // A delivery with no run going (a STOP got in between) starts nothing.
@@ -171,6 +178,52 @@ void testClockWrap() {
   CHECK(r.expired(start + kLimit, kLimit));
 }
 
+// --- StopConfirm ---------------------------------------------------------------
+
+void testStopThatWorked() {
+  StopConfirm s;
+  CHECK(!s.observe(on(100)));  // nothing delivered yet
+  s.delivered(1000);
+  CHECK(!s.observe(on(1200)));  // the machine is still switching
+  CHECK(!s.observe(off(2100)));
+  CHECK(!s.observe(off(2300)));
+  CHECK(!s.observe(on(9000)));  // fog started at the machine later: not ours to stop
+}
+
+void testStopThatWasMissed() {
+  StopConfirm s;
+  s.delivered(1000);
+  CHECK(!s.observe(on(2500)));
+  CHECK(!s.observe(on(1000 + kStopConfirmMs - 1)));
+  CHECK(s.observe(on(1000 + kStopConfirmMs)));
+  CHECK(!s.observe(on(1000 + kStopConfirmMs + 200)));  // asked once per delivered STOP
+  s.delivered(4000);
+  CHECK(s.observe(on(4000 + kStopConfirmMs)));  // missed again: ask again
+}
+
+void testStopConfirmIgnoresOddAndMissingFrames() {
+  StopConfirm s;
+  s.delivered(1000);
+  CHECK(!s.observe(off(2100)));  // one odd frame is no confirmation
+  CHECK(!s.observe(off(2100)));
+  CHECK(!s.observe(kUnknown));
+  CHECK(s.observe(on(3500)));
+}
+
+void testStartEndsTheWait() {
+  StopConfirm s;
+  s.delivered(1000);
+  s.cancel();
+  CHECK(!s.observe(on(5000)));
+}
+
+void testStopConfirmClockWrap() {
+  StopConfirm s;
+  s.delivered(0xFFFFFF00u);
+  CHECK(!s.observe(on(0x00000100u)));
+  CHECK(s.observe(on(0xFFFFFF00u + kStopConfirmMs)));
+}
+
 }  // namespace
 
 int main() {
@@ -185,6 +238,11 @@ int main() {
   testMissingTelemetryKeepsTheClock();
   testLimitChangedDuringARun();
   testClockWrap();
+  testStopThatWorked();
+  testStopThatWasMissed();
+  testStopConfirmIgnoresOddAndMissingFrames();
+  testStartEndsTheWait();
+  testStopConfirmClockWrap();
   if (g_failures == 0) std::printf("OK: all run limit tests passed\n");
   return g_failures == 0 ? 0 : 1;
 }
